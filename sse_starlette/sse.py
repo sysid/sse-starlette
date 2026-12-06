@@ -394,15 +394,76 @@ class EventSourceResponse(Response):
             self._send_interrupted = True
             raise SendTimeoutError()
 
+    async def _close_body_iterator(self, *, entered: bool) -> None:
+        """Close the body iterator so its cleanup runs, bounded by the deadline.
+
+        Issue #217: the shield needs its own deadline (``cleanup_timeout``),
+        because nothing outside a shield can cancel it.
+
+        Issue #156: with ``entered=False`` the iterator was never iterated --
+        e.g. the client disconnected while the initial ``http.response.start``
+        send was still in flight, before the first ``__anext__()``. A plain
+        ``aclose()`` is a no-op for a never-entered async generator: its body
+        never runs, so no ``try`` is registered and its ``finally`` cleanup
+        never executes. Enter it first (discarding the first item, which can
+        no longer be sent) so that the following ``aclose()`` throws
+        ``GeneratorExit`` at the yield point and the ``finally`` runs. If
+        entering raises, the generator has already terminated and its cleanup
+        has run. Custom async iterators without ``__anext__`` are just closed.
+        """
+        aclose = getattr(self.body_iterator, "aclose", None)
+        if aclose is None:
+            return
+        with anyio.move_on_after(self._cleanup_timeout, shield=True) as cleanup_scope:
+            try:
+                if not entered:
+                    anext = getattr(self.body_iterator, "__anext__", None)
+                    if anext is not None:
+                        try:
+                            await anext()
+                        except StopAsyncIteration:
+                            # The generator ran to completion on entry; its
+                            # cleanup has already run, nothing left to close.
+                            return
+                        except Exception:
+                            # The generator failed on entry and is closed;
+                            # its cleanup has run. Keep the original error
+                            # (the interrupted send) as the propagating one.
+                            logger.exception(
+                                "Error entering body iterator while closing it "
+                                "after an interrupted start"
+                            )
+                            return
+                await aclose()
+            except Exception:
+                logger.exception(
+                    "Error closing body iterator after encoding or send failure"
+                )
+        # cancel_called, not cancelled_caught: a generator that swallows
+        # the cancellation has still had its cleanup cut short.
+        if cleanup_scope.cancel_called:
+            logger.warning(
+                "Body iterator cleanup cancelled after %s seconds",
+                self._cleanup_timeout,
+            )
+
     async def _stream_response(self, send: Send) -> None:
         """Send out SSE data to the client as it becomes available in the iterator."""
-        await send(
-            {
-                "type": "http.response.start",
-                "status": self.status_code,
-                "headers": self.raw_headers,
-            }
-        )
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+        except BaseException:
+            # Issue #156: a send that yields (custom middleware, alternative
+            # ASGI server) lets a disconnect cancel the response here, before
+            # the iterator below is ever entered. Close (and first enter) the
+            # iterator so its cleanup still runs before the error escapes.
+            await self._close_body_iterator(entered=False)
+            raise
         self._response_started = True
 
         async for data in self.body_iterator:
@@ -416,24 +477,7 @@ class EventSourceResponse(Response):
             except BaseException:
                 # The iterator is suspended at yield during encoding and sending.
                 # Close it on failure so its cleanup runs before the error escapes.
-                aclose = getattr(self.body_iterator, "aclose", None)
-                if aclose is not None:
-                    with anyio.move_on_after(
-                        self._cleanup_timeout, shield=True
-                    ) as cleanup_scope:
-                        try:
-                            await aclose()
-                        except Exception:
-                            logger.exception(
-                                "Error closing body iterator after encoding or send failure"
-                            )
-                    # cancel_called, not cancelled_caught: a generator that swallows
-                    # the cancellation has still had its cleanup cut short.
-                    if cleanup_scope.cancel_called:
-                        logger.warning(
-                            "Body iterator cleanup cancelled after %s seconds",
-                            self._cleanup_timeout,
-                        )
+                await self._close_body_iterator(entered=True)
                 raise
 
         async with self._send_lock:
