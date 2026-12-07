@@ -44,6 +44,13 @@ def test_server_sent_event(input, expected):
         assert ServerSentEvent(**input).encode() == expected
 
 
+def test_server_sent_event_id_with_nul_raises():
+    """A client ignores an id field that contains NUL (WHATWG HTML 9.2.6)."""
+    with pytest.raises(ValueError, match="NUL"):
+        ServerSentEvent("foo", id="a\0b").encode()
+    assert ServerSentEvent("foo", id="ab").encode() == b"id: ab\r\ndata: foo\r\n\r\n"
+
+
 @pytest.mark.parametrize(
     "input, expected",
     [

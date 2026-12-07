@@ -36,6 +36,8 @@ class ServerSentEvent:
                 buffer.write(f": {chunk}{self._sep}")
 
         if self.id is not None:
+            if "\0" in self.id:
+                raise ValueError("event id must not contain NUL")
             # Clean newlines in the event id
             buffer.write("id: " + self._LINE_SEP_EXPR.sub("", self.id) + self._sep)
 
