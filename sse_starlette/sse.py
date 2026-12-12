@@ -258,6 +258,7 @@ class EventSourceResponse(Response):
         ping_message_factory: Callable returning custom ping ServerSentEvent.
         data_sender_callable: Async callable for push-based data sending.
         send_timeout: Timeout in seconds for individual data or heartbeat sends.
+            Must be > 0; ``None`` means no limit.
         client_close_handler_callable: Async callback on client disconnect.
         shutdown_event: Optional ``anyio.Event`` set by the library when server
             shutdown is detected. Generators can watch this event to send farewell
@@ -314,6 +315,10 @@ class EventSourceResponse(Response):
         self.media_type = self.media_type if media_type is None else media_type
         self.background = background
         self.data_sender_callable = data_sender_callable
+        # anyio cancels a scope whose deadline has already passed as it is entered,
+        # so a send_timeout of 0 or less would fail every send.
+        if send_timeout is not None and send_timeout <= 0:
+            raise ValueError("send_timeout must be > 0")
         self.send_timeout = send_timeout
 
         # Build SSE-specific headers.
