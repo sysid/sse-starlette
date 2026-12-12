@@ -405,7 +405,13 @@ class EventSourceResponse(Response):
         )
         self._response_started = True
 
-        async for data in self.body_iterator:
+        # Keep the iterator we enter: another __aiter__() call may create a new one.
+        iterator = self.body_iterator.__aiter__()
+        while True:
+            try:
+                data = await iterator.__anext__()
+            except StopAsyncIteration:
+                break
             try:
                 chunk = ensure_bytes(data, self.sep)
                 logger.debug("chunk: %s", chunk)
@@ -417,6 +423,8 @@ class EventSourceResponse(Response):
                 # The iterator is suspended at yield during encoding and sending.
                 # Close it on failure so its cleanup runs before the error escapes.
                 aclose = getattr(self.body_iterator, "aclose", None)
+                if aclose is None:
+                    aclose = getattr(iterator, "aclose", None)
                 if aclose is not None:
                     with anyio.move_on_after(
                         self._cleanup_timeout, shield=True
