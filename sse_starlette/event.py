@@ -55,6 +55,8 @@ class ServerSentEvent:
         if self.retry is not None:
             if not isinstance(self.retry, int):
                 raise TypeError("retry argument must be int")
+            if self.retry < 0:
+                raise ValueError("retry argument must be >= 0")
             buffer.write(f"retry: {self.retry}{self._sep}")
 
         buffer.write(self._sep)
