@@ -88,7 +88,7 @@ class JSONServerSentEvent(ServerSentEvent):
 
 
 def ensure_bytes(data: Union[bytes, dict, ServerSentEvent, Any], sep: str) -> bytes:
-    if isinstance(data, (bytes, memoryview)):
+    if isinstance(data, (bytes, bytearray, memoryview)):
         return bytes(data)
     if isinstance(data, ServerSentEvent):
         return data.encode()
