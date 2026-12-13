@@ -20,7 +20,8 @@ anyio.create_task_group()
    |   (+ optional: data_sender_callable)
    |
    v
-All tasks cancelled --> background task (if any) --> return
+All tasks finished --> aclose() body iterator --> closing frame (if owed)
+                   --> background task (if any) --> return
 ```
 
 ---
@@ -35,20 +36,41 @@ async def cancel_on_finish(coro):
 
 This makes the task group a **race**: the first task to complete wins and kills the rest.
 
-If encoding fails or a data send is interrupted after the iterator has yielded,
-`_stream_response` closes the iterator when it supports `aclose()`, then re-raises
-the original exception.
+However the stream ends, `__call__` closes the body iterator exactly once, in a
+`finally` around the task group, when it supports `aclose()`. That covers a normal end,
+client disconnect, shutdown, encoding failures and interrupted sends (which leave the
+iterator suspended at `yield`), and cancellation from outside, including one that
+lands during the start send. Cancellation finalizes an async generator by itself, but
+an AnyIO memory receive stream stays open after a cancelled `receive()`; closing it
+makes an external producer's `send()` raise `BrokenResourceError` instead of blocking
+or filling an abandoned buffer.
+
+The close waits for the task group to exit, so every task has finished first:
+- nothing can race with `__anext__()`;
+- a `data_sender_callable` producer has finished its cancel handler before its stream
+  is closed. Closing earlier, inside `_stream_response`, raced the sibling producer: a
+  farewell `send_nowait()` in its cancel handler hit the closed stream and escaped the
+  task group as `BrokenResourceError`. Now the farewell lands in the buffer and is
+  dropped.
+
+The close targets the iterator the stream entered: when `__aiter__()` returns a
+separate object, that object holds the running generator. An iterable's own
+`aclose()` takes priority, because it may release more than the iterator.
 The close runs in a shielded cancel scope so asynchronous cleanup can finish even
-when the task group is already cancelled. This differs from cancellation while
-awaiting the next item, which is delivered directly into the iterator.
-If `aclose()` raises an `Exception`, it is logged and the original encoding or send
-exception is re-raised so cleanup failures do not mask the original failure.
+when the response is already cancelled.
+If `aclose()` raises an `Exception`, it is logged and the original exception
+propagates, so cleanup failures do not mask the original failure.
 
 Nothing outside a shield can cancel it, so the close has its own deadline,
 `cleanup_timeout` (#217). On expiry the cleanup is cancelled, a warning is logged and
 the original exception is re-raised. The deadline only reaches cleanup that can be
 cancelled: a nested shield or a blocking call in the generator's `finally` can still
-hang. The closing `more_body=False` frame needs no deadline because it is not
+hang. Because the close runs on every end of the stream, disconnect and shutdown can
+each wait up to `cleanup_timeout` for an `aclose()` that does slow I/O. A finished
+async generator or a memory stream closes at once, so in practice that means
+class-based iterables, or a generator suspended at `yield` whose `finally` does slow
+I/O. Open responses close concurrently, so the shutdown budget is
+`shutdown_grace_period + cleanup_timeout`, not that sum per response. The closing `more_body=False` frame needs no deadline because it is not
 shielded, so a disconnect or shutdown can already cancel a stalled send.
 
 ---
@@ -95,7 +117,10 @@ _stream_response         _ping        _exit_signal    _disconnect
    CANCEL <----------------+----- CANCEL <-+
       |
       v
-  Task group exits (iterator cancelled during iteration, or closed during send)
+  Task group exits (iterator cancelled in __anext__ or during send)
+      |
+      v
+  __call__ aclose()s the iterator
 ```
 
 ---
@@ -226,11 +251,11 @@ _stream_response         _ping        _exit_signal    _disconnect
            ...             |               |               |
     [timeout expires]      |               |               |
     timeout detected       |               |               |
-    aclose() iterator      |               |               |
     raise SendTimeoutError |               |               |
       |                    |               |               |
   EXCEPTION propagates through cancel_on_finish into task group
   Task group cancels all siblings
+  __call__ aclose()s the iterator, then SendTimeoutError propagates
 ```
 
 ### 5b: Heartbeat send times out (idle stream)
@@ -260,12 +285,11 @@ _stream_response         _ping        _exit_signal    _disconnect
   Generator's finally block runs
 ```
 
-**Why 5b does not `aclose()` the iterator.** `_stream_response` can close the
-iterator explicitly because it owns it and is not inside it at that moment.
-`_ping` cannot: `_stream_response` is typically suspended inside
-`body_iterator.__anext__()`, where `ag_running_async` is set, and `aclose()`
-would raise `RuntimeError: aclose(): asynchronous generator is already running`.
-Cancellation already finalizes the generator, so the ping path relies on that.
+**Why 5b does not `aclose()` the iterator.** `_ping` cannot: `_stream_response` is
+typically suspended inside `body_iterator.__anext__()`, where `ag_running_async` is
+set, and `aclose()` would raise `RuntimeError: aclose(): asynchronous generator is
+already running`. Cancellation already finalizes the generator, so the ping path
+relies on that; `__call__` then closes the iterator once the task group has exited.
 Asserted by `test_ping_whenSendTimesOut_thenTearsDownResponseAndRunsCleanup`.
 
 ---
