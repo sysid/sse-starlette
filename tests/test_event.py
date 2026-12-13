@@ -3,6 +3,14 @@ import pytest
 from sse_starlette.event import ServerSentEvent, JSONServerSentEvent, ensure_bytes
 
 
+def test_ensure_bytes_whenBytearray_thenPreservesFrame():
+    frame = bytearray(b"event: delta\ndata: token\n\n")
+    encoded = ensure_bytes(frame, "\r\n")
+    frame.clear()
+    assert isinstance(encoded, bytes)
+    assert encoded == b"event: delta\ndata: token\n\n"
+
+
 def test_ensure_bytes_whenMemoryview_thenReturnsBytes():
     """Parity with Starlette's StreamingResponse: memoryview chunks pass through."""
     mv = memoryview(b"hello")
