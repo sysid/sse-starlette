@@ -205,6 +205,12 @@ async def channel_endpoint(request):
     )
 ```
 
+When the stream ends for any reason (client disconnect, shutdown, send failure, or the
+channel running dry), the response closes `receive_channel` after all its tasks,
+including `data_sender_callable`, have finished. A producer outside the response then
+gets `anyio.BrokenResourceError` from `send()` and can stop. To keep a receive stream
+open across responses, pass a `receive_channel.clone()` instead.
+
 ### Cooperative Shutdown
 
 By default, generators receive `CancelledError` immediately when the server shuts down. With
@@ -249,6 +255,12 @@ async def graceful_stream(request):
 timeout (e.g. uvicorn's `--timeout-graceful-shutdown`), otherwise the process is killed before the
 grace period expires.
 
+After the stream ends, the response also awaits the body iterator's `aclose()`, for up to
+`cleanup_timeout`. A finished async generator or a memory stream closes at once, but a class-based
+iterable whose `aclose()` does network I/O can take that long. Open responses close concurrently,
+so budget `shutdown_grace_period + cleanup_timeout` within the server's graceful shutdown timeout,
+or lower `cleanup_timeout`.
+
 Without `shutdown_event` (the default), behavior is identical to previous versions: immediate
 cancellation on server shutdown.
 
@@ -266,7 +278,7 @@ cancellation on server shutdown.
 | `ping_message_factory` | `Callable` | `None` | Custom ping message creator |
 | `shutdown_event` | `anyio.Event` | `None` | Event set by library on server shutdown |
 | `shutdown_grace_period` | `float` | `0` | Seconds to wait after setting `shutdown_event` before force-cancel |
-| `cleanup_timeout` | `float` | `30.0` | Seconds to wait for the generator's cleanup after an encoding failure or interrupted send, then cancel it and log a warning (`None` = no limit). Cannot stop a nested shield or a blocking call |
+| `cleanup_timeout` | `float` | `30.0` | Seconds to wait for the body iterator's `aclose()`, which runs once the stream has ended for any reason, then cancel it and log a warning (`None` = no limit). Cannot stop a nested shield or a blocking call |
 
 ### Client Disconnection
 

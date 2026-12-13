@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 from typing import (
     Any,
     AsyncIterable,
+    AsyncIterator,
     Awaitable,
     Callable,
     Coroutine,
@@ -267,12 +268,14 @@ class EventSourceResponse(Response):
             before force-cancelling the generator. Must be >= 0. Should be less
             than your ASGI server's graceful shutdown timeout. Default: 0
             (immediate cancel, identical to pre-v3.3.0 behavior).
-        cleanup_timeout: Seconds to wait for the body iterator's ``aclose()`` after
-            an encoding failure or an interrupted send. On expiry the cleanup is
+        cleanup_timeout: Seconds to wait for the body iterator's ``aclose()``, which
+            runs once the stream has ended for any reason. On expiry the cleanup is
             cancelled, a warning is logged and the original interruption continues.
             Must be >= 0; ``None`` means no limit. Only cleanup that can be cancelled
             is bounded: a nested shield or a blocking call can still hang.
-            Default: ``DEFAULT_CLEANUP_TIMEOUT``.
+            Disconnect and shutdown wait for it too, so ``shutdown_grace_period`` plus
+            ``cleanup_timeout`` should fit within the server's graceful shutdown
+            timeout. Default: ``DEFAULT_CLEANUP_TIMEOUT``.
     """
 
     DEFAULT_PING_INTERVAL = 15
@@ -354,10 +357,12 @@ class EventSourceResponse(Response):
         self._shutdown_grace_period = shutdown_grace_period
 
         # Issue #217: nothing outside a shield can cancel it, so the shielded
-        # aclose() in _stream_response needs its own deadline.
+        # aclose() in _close_body_iterator needs its own deadline.
         if cleanup_timeout is not None and cleanup_timeout < 0:
             raise ValueError("cleanup_timeout must be >= 0")
         self._cleanup_timeout = cleanup_timeout
+        # Set once _stream_response has entered the body; None if it never got there.
+        self._entered_iterator: Optional[AsyncIterator[Any]] = None
 
         self.active = True
         # Response lifecycle, so a stream cut short by the exit signal can still be
@@ -399,6 +404,38 @@ class EventSourceResponse(Response):
             self._send_interrupted = True
             raise SendTimeoutError()
 
+    async def _close_body_iterator(self) -> None:
+        """Close the body once, after every task of the response has finished.
+
+        Runs on every end of the stream: normal end, client disconnect, shutdown,
+        encoding or send failure, and cancellation from outside, including one that
+        lands during the start send. Encoding and send failures leave an async
+        generator suspended at yield; cancellation finalizes it but leaves e.g. an
+        AnyIO memory receive stream open, so an external producer would never learn
+        the client is gone. Closing only after the task group has exited means a
+        ``data_sender_callable`` producer has finished its cancel handler before its
+        stream is closed under it, and nothing can race with ``__anext__``. The
+        iterable's own aclose() comes first because it may release more than the
+        iterator.
+        """
+        aclose = getattr(self.body_iterator, "aclose", None) or getattr(
+            self._entered_iterator, "aclose", None
+        )
+        if aclose is None:
+            return
+        with anyio.move_on_after(self._cleanup_timeout, shield=True) as cleanup_scope:
+            try:
+                await aclose()
+            except Exception:
+                logger.exception("Error closing body iterator")
+        # cancel_called, not cancelled_caught: a generator that swallows the
+        # cancellation has still had its cleanup cut short.
+        if cleanup_scope.cancel_called:
+            logger.warning(
+                "Body iterator cleanup cancelled after %s seconds",
+                self._cleanup_timeout,
+            )
+
     async def _stream_response(self, send: Send) -> None:
         """Send out SSE data to the client as it becomes available in the iterator."""
         await send(
@@ -410,36 +447,22 @@ class EventSourceResponse(Response):
         )
         self._response_started = True
 
-        async for data in self.body_iterator:
+        # Keep the iterator actually entered: __aiter__() of an iterable may return a
+        # new object, and only that object holds the running generator, so
+        # _close_body_iterator() needs it. anext(), not `async for`, because that
+        # would call __aiter__() on it a second time.
+        iterator = self._entered_iterator = aiter(self.body_iterator)
+        while True:
             try:
-                chunk = ensure_bytes(data, self.sep)
-                logger.debug("chunk: %s", chunk)
-                await self._send_with_timeout(
-                    send,
-                    {"type": "http.response.body", "body": chunk, "more_body": True},
-                )
-            except BaseException:
-                # The iterator is suspended at yield during encoding and sending.
-                # Close it on failure so its cleanup runs before the error escapes.
-                aclose = getattr(self.body_iterator, "aclose", None)
-                if aclose is not None:
-                    with anyio.move_on_after(
-                        self._cleanup_timeout, shield=True
-                    ) as cleanup_scope:
-                        try:
-                            await aclose()
-                        except Exception:
-                            logger.exception(
-                                "Error closing body iterator after encoding or send failure"
-                            )
-                    # cancel_called, not cancelled_caught: a generator that swallows
-                    # the cancellation has still had its cleanup cut short.
-                    if cleanup_scope.cancel_called:
-                        logger.warning(
-                            "Body iterator cleanup cancelled after %s seconds",
-                            self._cleanup_timeout,
-                        )
-                raise
+                data = await anext(iterator)
+            except StopAsyncIteration:
+                break
+            chunk = ensure_bytes(data, self.sep)
+            logger.debug("chunk: %s", chunk)
+            await self._send_with_timeout(
+                send,
+                {"type": "http.response.body", "body": chunk, "more_body": True},
+            )
 
         async with self._send_lock:
             # Flip `active` only after the closing send returns. If it flipped first,
@@ -605,29 +628,34 @@ class EventSourceResponse(Response):
         # v4 wraps task-group failures in ExceptionGroup; user middleware
         # expects the bare exception.
         with collapse_excgroups():
-            async with anyio.create_task_group() as task_group:
-                # https://trio.readthedocs.io/en/latest/reference-core.html#custom-supervisors
-                async def cancel_on_finish(coro: Callable[[], Awaitable[None]]):
-                    await coro()
-                    task_group.cancel_scope.cancel()
+            try:
+                async with anyio.create_task_group() as task_group:
+                    # https://trio.readthedocs.io/en/latest/reference-core.html#custom-supervisors
+                    async def cancel_on_finish(coro: Callable[[], Awaitable[None]]):
+                        await coro()
+                        task_group.cancel_scope.cancel()
 
-                task_group.start_soon(
-                    cancel_on_finish, lambda: self._stream_response(send)
-                )
-                # ping_interval == 0 disables keep-alive pings entirely (#206)
-                if self._ping_interval > 0:
-                    task_group.start_soon(cancel_on_finish, lambda: self._ping(send))
-                task_group.start_soon(
-                    cancel_on_finish, self._listen_for_exit_signal_with_grace
-                )
+                    task_group.start_soon(
+                        cancel_on_finish, lambda: self._stream_response(send)
+                    )
+                    # ping_interval == 0 disables keep-alive pings entirely (#206)
+                    if self._ping_interval > 0:
+                        task_group.start_soon(
+                            cancel_on_finish, lambda: self._ping(send)
+                        )
+                    task_group.start_soon(
+                        cancel_on_finish, self._listen_for_exit_signal_with_grace
+                    )
 
-                if self.data_sender_callable:
-                    task_group.start_soon(self.data_sender_callable)
+                    if self.data_sender_callable:
+                        task_group.start_soon(self.data_sender_callable)
 
-                # Wait for the client to disconnect last
-                task_group.start_soon(
-                    cancel_on_finish, lambda: self._listen_for_disconnect(receive)
-                )
+                    # Wait for the client to disconnect last
+                    task_group.start_soon(
+                        cancel_on_finish, lambda: self._listen_for_disconnect(receive)
+                    )
+            finally:
+                await self._close_body_iterator()
 
         # The exit signal cancels _stream_response while it waits for the next event,
         # before it sends the closing body. Without one the ASGI server sees a started

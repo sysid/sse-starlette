@@ -378,6 +378,323 @@ class TestEventSourceResponse:
                     raise
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("buffer_size", [0, 10])
+    @pytest.mark.parametrize("event_sent_first", [False, True])
+    async def test_stream_whenDisconnectedWhileWaitingForChannel_thenClosesReceiveStream(
+        self, buffer_size, event_sent_first
+    ):
+        # Cancellation finalizes an async generator, but only stops receive() on an
+        # AnyIO memory stream: the stream stays open, and its producer would block or
+        # fill a buffer that nobody reads any more.
+        send_channel, receive_channel = anyio.create_memory_object_stream(buffer_size)
+        sent = []
+
+        async def producer():
+            if event_sent_first:
+                await send_channel.send({"data": "first event"})
+            await anyio.sleep_forever()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                sent.append(message["body"])
+
+        async def receive():
+            # Disconnect while the response waits for the next event, not while it sends.
+            while receive_channel.statistics().tasks_waiting_receive == 0 or (
+                event_sent_first and not sent
+            ):
+                await anyio.lowlevel.checkpoint()
+            return {"type": "http.disconnect"}
+
+        response = EventSourceResponse(
+            receive_channel, ping=0, data_sender_callable=producer
+        )
+
+        try:
+            with anyio.fail_after(1):
+                await response(
+                    {"type": "http", "method": "GET", "headers": []}, receive, send
+                )
+
+            assert sent == ([b"data: first event\r\n\r\n"] if event_sent_first else [])
+            assert receive_channel.statistics().open_receive_streams == 0
+            with pytest.raises(anyio.BrokenResourceError):
+                send_channel.send_nowait({"data": "after disconnect"})
+        finally:
+            send_channel.close()
+            receive_channel.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("failure", ["send", "encoding"])
+    async def test_stream_whenIterableReturnsSeparateIterator_thenClosesThatIterator(
+        self, failure
+    ):
+        cleanup = []
+
+        async def event_publisher():
+            try:
+                yield {"bogus_field": 1} if failure == "encoding" else {"data": "first"}
+                pytest.fail("A failed event must not request another one")
+            finally:
+                await anyio.lowlevel.checkpoint()
+                cleanup.append("closed")
+
+        class EventFeed:
+            # No aclose() of its own: only the generator that __aiter__ returns
+            # holds resources, so that generator is what must be closed.
+            def __init__(self):
+                self.publisher = None
+
+            def __aiter__(self):
+                self.publisher = event_publisher()
+                return self.publisher
+
+        feed = EventFeed()
+        response = EventSourceResponse(feed, ping=0)
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                raise OSError("connection closed")
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        try:
+            with anyio.fail_after(1):
+                with pytest.raises(TypeError if failure == "encoding" else OSError):
+                    await response(
+                        {"type": "http", "method": "GET", "headers": []}, receive, send
+                    )
+
+            assert cleanup == ["closed"]
+        finally:
+            if feed.publisher is not None:
+                await feed.publisher.aclose()
+
+    @pytest.mark.anyio
+    async def test_stream_whenIteratorLacksAiter_thenStreamsAllEvents(self):
+        sent = []
+
+        class Cursor:
+            # Only __anext__: `async for` over the iterable accepts it, a second
+            # `async for` over the cursor itself would raise TypeError.
+            def __init__(self):
+                self.events = [{"data": "first"}, {"data": "second"}]
+
+            async def __anext__(self):
+                if not self.events:
+                    raise StopAsyncIteration
+                return self.events.pop(0)
+
+        class EventFeed:
+            def __aiter__(self):
+                return Cursor()
+
+        response = EventSourceResponse(EventFeed(), ping=0)
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                sent.append(message["body"])
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        with anyio.fail_after(1):
+            await response(
+                {"type": "http", "method": "GET", "headers": []}, receive, send
+            )
+
+        assert sent == [b"data: first\r\n\r\n", b"data: second\r\n\r\n", b""]
+
+    @pytest.mark.anyio
+    async def test_stream_whenIterableDefinesAclose_thenClosesTheIterable(self):
+        cleanup = []
+
+        async def event_publisher():
+            try:
+                yield {"data": "first"}
+            finally:
+                cleanup.append("generator closed")
+
+        class Subscription:
+            # Its aclose() releases more than the generator, so it keeps priority
+            # over the iterator that __aiter__ returns.
+            def __init__(self):
+                self.publisher = event_publisher()
+
+            def __aiter__(self):
+                return self.publisher
+
+            async def aclose(self):
+                cleanup.append("subscription closed")
+                await self.publisher.aclose()
+
+        subscription = Subscription()
+        response = EventSourceResponse(subscription, ping=0)
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                raise OSError("connection closed")
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        try:
+            with anyio.fail_after(1):
+                with pytest.raises(OSError):
+                    await response(
+                        {"type": "http", "method": "GET", "headers": []}, receive, send
+                    )
+
+            assert cleanup == ["subscription closed", "generator closed"]
+        finally:
+            await subscription.publisher.aclose()
+
+    @pytest.mark.anyio
+    async def test_stream_whenIterableEndsNormally_thenClosesItOnce(self):
+        # A class-based iterable may hold a connection or cursor beyond its last
+        # item, so the response releases it on every end of stream, not only on
+        # errors.
+        closed = []
+        sent = []
+
+        class Cursor:
+            def __init__(self):
+                self.events = [{"data": "first"}, {"data": "second"}]
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self.events:
+                    raise StopAsyncIteration
+                return self.events.pop(0)
+
+            async def aclose(self):
+                closed.append("cursor closed")
+
+        response = EventSourceResponse(Cursor(), ping=0)
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                sent.append(message["body"])
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        with anyio.fail_after(1):
+            await response(
+                {"type": "http", "method": "GET", "headers": []}, receive, send
+            )
+
+        assert sent == [b"data: first\r\n\r\n", b"data: second\r\n\r\n", b""]
+        assert closed == ["cursor closed"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("interruption", ["client_disconnects", "caller_cancels"])
+    async def test_stream_whenInterruptedDuringResponseStart_thenClosesReceiveStream(
+        self, interruption
+    ):
+        # Behind BaseHTTPMiddleware the start message travels through a memory
+        # channel and can block, so an interruption may land before the first event
+        # is requested. The receive stream must be closed all the same, or an
+        # external producer never learns that the response is gone.
+        send_channel, receive_channel = anyio.create_memory_object_stream(10)
+        start_blocked = anyio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                start_blocked.set()
+                await anyio.sleep_forever()
+
+        async def receive():
+            if interruption == "client_disconnects":
+                await start_blocked.wait()
+                return {"type": "http.disconnect"}
+            await anyio.sleep_forever()
+
+        response = EventSourceResponse(receive_channel, ping=0)
+
+        try:
+            with anyio.fail_after(1):
+                async with anyio.create_task_group() as task_group:
+                    task_group.start_soon(
+                        response,
+                        {"type": "http", "method": "GET", "headers": []},
+                        receive,
+                        send,
+                    )
+                    if interruption == "caller_cancels":
+                        await start_blocked.wait()
+                        task_group.cancel_scope.cancel()
+
+            assert receive_channel.statistics().open_receive_streams == 0
+            with pytest.raises(anyio.BrokenResourceError):
+                send_channel.send_nowait({"data": "after interruption"})
+        finally:
+            send_channel.close()
+            receive_channel.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("disconnect_while", ["waiting_for_event", "sending_event"])
+    async def test_stream_whenProducerSendsAfterCancellation_thenResponseEndsWithoutError(
+        self, disconnect_while
+    ):
+        # The response closes the receive stream only after its task group has
+        # finished, so the producer's cancel handler still finds the stream open. A
+        # farewell event lands in the buffer and is dropped: it can never reach the
+        # client, but it must not surface as BrokenResourceError either.
+        send_channel, receive_channel = anyio.create_memory_object_stream(10)
+        producer_exits = []
+        client_stopped_reading = anyio.Event()
+
+        async def producer():
+            try:
+                if disconnect_while == "sending_event":
+                    await send_channel.send({"data": "first"})
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class() as exc:
+                # The shielded await lets the response's own task handle the
+                # cancellation first, which is where an early close would happen.
+                with anyio.CancelScope(shield=True):
+                    await anyio.sleep(0.01)
+                send_channel.send_nowait({"event": "bye"})
+                producer_exits.append(type(exc))
+                raise
+
+        async def send(message):
+            if (
+                message["type"] == "http.response.body"
+                and disconnect_while == "sending_event"
+            ):
+                client_stopped_reading.set()
+                await anyio.sleep_forever()
+
+        async def receive():
+            if disconnect_while == "waiting_for_event":
+                while receive_channel.statistics().tasks_waiting_receive == 0:
+                    await anyio.lowlevel.checkpoint()
+            else:
+                await client_stopped_reading.wait()
+            return {"type": "http.disconnect"}
+
+        response = EventSourceResponse(
+            receive_channel, ping=0, data_sender_callable=producer
+        )
+
+        try:
+            with anyio.fail_after(1):
+                await response(
+                    {"type": "http", "method": "GET", "headers": []}, receive, send
+                )
+
+            assert producer_exits == [anyio.get_cancelled_exc_class()]
+            assert receive_channel.statistics().open_receive_streams == 0
+        finally:
+            send_channel.close()
+            receive_channel.close()
+
+    @pytest.mark.anyio
     @pytest.mark.parametrize("buffer_size", [0, 1, 10])
     async def test_send_whenClientDisconnectsWithMemoryChannel_thenProducerIsCancelledCleanly(
         self, buffer_size
