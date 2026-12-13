@@ -200,6 +200,13 @@ class TestEventSourceResponse:
 
         assert cleanup_executed, "Cleanup should be executed on timeout"
 
+    @pytest.mark.parametrize("send_timeout", [0, -1])
+    def test_sendTimeout_whenNotPositive_thenRaisesValueError(self, send_timeout):
+        # A deadline that has already passed cancels every send, so the first
+        # event would always fail with SendTimeoutError.
+        with pytest.raises(ValueError, match=r"send_timeout must be > 0"):
+            EventSourceResponse(iter(()), send_timeout=send_timeout)
+
     @pytest.mark.anyio
     @pytest.mark.parametrize(
         "interruption", ["disconnect", "shutdown", "cancel", "send_error", "timeout"]

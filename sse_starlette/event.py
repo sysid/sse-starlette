@@ -53,8 +53,11 @@ class ServerSentEvent:
                 buffer.write(f"data: {chunk}{self._sep}")
 
         if self.retry is not None:
-            if not isinstance(self.retry, int):
+            # bool is an int subclass but would encode as "True"/"False".
+            if not isinstance(self.retry, int) or isinstance(self.retry, bool):
                 raise TypeError("retry argument must be int")
+            if self.retry < 0:
+                raise ValueError("retry argument must be >= 0")
             buffer.write(f"retry: {self.retry}{self._sep}")
 
         buffer.write(self._sep)
@@ -88,7 +91,7 @@ class JSONServerSentEvent(ServerSentEvent):
 
 
 def ensure_bytes(data: Union[bytes, dict, ServerSentEvent, Any], sep: str) -> bytes:
-    if isinstance(data, (bytes, memoryview)):
+    if isinstance(data, (bytes, bytearray, memoryview)):
         return bytes(data)
     if isinstance(data, ServerSentEvent):
         return data.encode()

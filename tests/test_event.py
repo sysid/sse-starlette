@@ -3,6 +3,15 @@ import pytest
 from sse_starlette.event import ServerSentEvent, JSONServerSentEvent, ensure_bytes
 
 
+def test_ensure_bytes_whenBytearray_thenPreservesFrame():
+    """A preformatted bytearray frame is passed through as an immutable copy."""
+    frame = bytearray(b"event: delta\ndata: token\n\n")
+    encoded = ensure_bytes(frame, "\r\n")
+    frame.clear()
+    assert isinstance(encoded, bytes)
+    assert encoded == b"event: delta\ndata: token\n\n"
+
+
 def test_ensure_bytes_whenMemoryview_thenReturnsBytes():
     """Parity with Starlette's StreamingResponse: memoryview chunks pass through."""
     mv = memoryview(b"hello")
@@ -150,3 +159,17 @@ def test_retry_is_int():
     with pytest.raises(TypeError) as ctx:
         _ = ServerSentEvent(0, retry="ten").encode()  # type: ignore
     assert str(ctx.value) == "retry argument must be int"
+
+
+def test_retry_whenNegative_thenRaisesValueError():
+    """A client ignores a negative retry field (WHATWG HTML 9.2.6)."""
+    with pytest.raises(ValueError, match="retry argument must be >= 0"):
+        ServerSentEvent("foo", retry=-1).encode()
+    assert ServerSentEvent("foo", retry=0).encode() == b"data: foo\r\nretry: 0\r\n\r\n"
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_retry_whenBool_thenRaisesTypeError(retry):
+    """bool is an int subclass, but 'retry: True' is not ASCII digits, so a client ignores it."""
+    with pytest.raises(TypeError, match="retry argument must be int"):
+        ServerSentEvent("foo", retry=retry).encode()
