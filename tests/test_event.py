@@ -166,3 +166,10 @@ def test_retry_whenNegative_thenRaisesValueError():
     with pytest.raises(ValueError, match="retry argument must be >= 0"):
         ServerSentEvent("foo", retry=-1).encode()
     assert ServerSentEvent("foo", retry=0).encode() == b"data: foo\r\nretry: 0\r\n\r\n"
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_retry_whenBool_thenRaisesTypeError(retry):
+    """bool is an int subclass, but 'retry: True' is not ASCII digits, so a client ignores it."""
+    with pytest.raises(TypeError, match="retry argument must be int"):
+        ServerSentEvent("foo", retry=retry).encode()
