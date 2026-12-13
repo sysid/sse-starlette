@@ -159,3 +159,10 @@ def test_retry_is_int():
     with pytest.raises(TypeError) as ctx:
         _ = ServerSentEvent(0, retry="ten").encode()  # type: ignore
     assert str(ctx.value) == "retry argument must be int"
+
+
+def test_retry_whenNegative_thenRaisesValueError():
+    """A client ignores a negative retry field (WHATWG HTML 9.2.6)."""
+    with pytest.raises(ValueError, match="retry argument must be >= 0"):
+        ServerSentEvent("foo", retry=-1).encode()
+    assert ServerSentEvent("foo", retry=0).encode() == b"data: foo\r\nretry: 0\r\n\r\n"
