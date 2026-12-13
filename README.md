@@ -378,18 +378,11 @@ python examples/demonstrations/advanced_patterns/error_recovery.py
 
 If you are using Postman, please see: https://github.com/sysid/sse-starlette/issues/47#issuecomment-1445953826
 
-### Performance Optimization
+### Limiting Concurrent Streams
 
-```python
-# Connection limits
-class ConnectionLimiter:
-    def __init__(self, max_connections=100):
-        self.semaphore = asyncio.Semaphore(max_connections)
-    
-    async def limited_endpoint(self, request):
-        async with self.semaphore:
-            return EventSourceResponse(generate_events())
-```
+An endpoint only builds the response; the stream runs after the endpoint has returned. A semaphore held in the endpoint (`async with semaphore: return EventSourceResponse(...)`) is therefore released before the first event is sent and limits nothing. Hold the permit in the response's `__call__` instead, and reject over-limit clients with `503` rather than queueing them: a permit frees up only when another stream ends, which for an endless stream may be never.
+
+See [`examples/08_connection_limit.py`](examples/08_connection_limit.py). A browser `EventSource` does not reconnect after a non-200 response, so the client has to handle the error and retry itself.
 
 ## Network-Level Gotchas
 
