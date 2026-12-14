@@ -551,6 +551,10 @@ class EventSourceResponse(Response):
         """
         while self.active:
             await anyio.sleep(self._ping_interval)
+            # Middleware may suspend before forwarding http.response.start.
+            # A heartbeat must not reach the server ahead of the headers.
+            if not self._response_started:
+                continue
             sse_ping = (
                 self.ping_message_factory()
                 if self.ping_message_factory

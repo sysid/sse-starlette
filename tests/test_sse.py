@@ -795,6 +795,48 @@ class TestEventSourceResponse:
         assert header_value == "text/event-stream; charset=utf-8"
 
     @pytest.mark.anyio
+    async def test_ping_whenStartSendIsPending_thenHeadersPrecedeHeartbeats(
+        self, monkeypatch
+    ):
+        """Middleware can suspend before forwarding http.response.start."""
+        ticks = 0
+        headers_sent = anyio.Event()
+        release_start = anyio.Event()
+        ping_sent = anyio.Event()
+        sent = []
+
+        async def events():
+            await ping_sent.wait()
+            yield "token"
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                await release_start.wait()
+                headers_sent.set()
+            elif message["body"].startswith(b": ping"):
+                ping_sent.set()
+            sent.append(message)
+
+        async def tick(interval):
+            nonlocal ticks
+            if interval != 10 or ticks >= 2:
+                await anyio.sleep_forever()
+            ticks += 1
+            # Let one heartbeat tick while the start send is still pending.
+            if ticks == 2:
+                release_start.set()
+                await headers_sent.wait()
+
+        monkeypatch.setattr("sse_starlette.sse.anyio.sleep", tick)
+        response = EventSourceResponse(events(), ping=10)
+        with anyio.fail_after(5):
+            await response({"type": "http", "method": "GET"}, anyio.sleep_forever, send)
+
+        assert sent[0]["type"] == "http.response.start"
+        assert sent[1]["body"].startswith(b": ping")
+        assert sent[2]["body"] == b"data: token\r\n\r\n"
+
+    @pytest.mark.anyio
     async def test_ping_whenTimerTicks_thenSendsOneMessagePerTick(self, monkeypatch):
         """Test ping cadence with logical ticks instead of elapsed wall time.
 
@@ -827,6 +869,8 @@ class TestEventSourceResponse:
                 response.active = False
 
         monkeypatch.setattr("sse_starlette.sse.anyio.sleep", counted_sleep)
+
+        response._response_started = True  # Drive _ping without _stream_response.
 
         # Act
         await response._ping(send)
@@ -863,6 +907,8 @@ class TestEventSourceResponse:
 
         async def blocked_send(_message):
             await anyio.sleep_forever()
+
+        response._response_started = True  # Drive _ping without _stream_response.
 
         # Act & Assert
         with anyio.fail_after(5):
