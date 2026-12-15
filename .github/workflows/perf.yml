@@ -11,7 +11,7 @@ on:
     inputs:
       repetitions:
         description: 'Repetitions of the noise run (HEAD against a copy of itself)'
-        default: '10'
+        default: '3'
 
 permissions:
   contents: read

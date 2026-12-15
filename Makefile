@@ -106,6 +106,17 @@ perf-compare:  ## timings of HEAD against BASE (default: main); measures commits
 perf-noise:  ## timings of HEAD against a copy of itself: the noise of this machine
 	uv run --script benchmarks/report.py noise
 
+.PHONY: perf-log-fetch
+perf-log-fetch:  ## replace benchmarks/releases.md by the log of the newest perf-log run on main
+	@# Into a scratch directory first: gh does not replace a file that exists.
+	@run="$$(gh run list --workflow perf-log.yml --branch main --event workflow_dispatch \
+		--status success --limit 1 --json databaseId --jq '.[].databaseId')"; \
+	test -n "$$run" || { echo "no successful perf-log run on main, start the workflow first"; exit 1; }; \
+	scratch="$$(mktemp -d)"; \
+	gh run download "$$run" --name release-log --dir "$$scratch" && \
+	mv "$$scratch/releases.md" benchmarks/releases.md && \
+	echo "benchmarks/releases.md is the log of run $$run: check it with git diff, then commit it"
+
 
 ################################################################################
 # Code Quality \

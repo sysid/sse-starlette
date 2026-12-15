@@ -8,12 +8,18 @@
     benchmarks/report.py compare                  # main against HEAD
     benchmarks/report.py compare v3.8.0 HEAD      # any two commits, tags or branches
     benchmarks/report.py noise --repetitions 10   # HEAD against a copy of itself
+    benchmarks/report.py log                      # releases missing from releases.md
 
 asv benchmarks commits, not the working tree: commit a change before measuring it.
 
 `noise` answers how large a difference this machine reports when nothing changed. It compares
 HEAD with a second commit object that has the same tree. That object is made with
 `git commit-tree`: no branch, no ref and nothing in the working tree changes.
+
+`log` appends one line per release to benchmarks/releases.md: its counts, and its timings
+as ratios to the release before it. Each release is compared with its predecessor in one
+asv run, so the two are measured in alternating rounds on the same machine. The log is
+recorded in CI only, so that all of its lines come from the same kind of machine.
 
 The exit code is 0 whenever a table was produced, whatever the table says: this is a report,
 not a gate. In GitHub Actions the tables also go to the job summary.
@@ -25,6 +31,7 @@ import argparse
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +40,54 @@ ASV = ["uvx", "--python", "3.15", "asv@0.6.6"]
 # asv stores results under the machine's name and defaults to the hostname. A hostname does
 # not belong in results that may be committed to a public repository later.
 MACHINE = "ci" if os.environ.get("CI") else "local"
+
+LOG = HERE / "releases.md"
+# The oldest release the log starts from when nothing else is asked for.
+FIRST_RELEASE = "v3.0.0"
+# Benchmark and column heading. Of a count the log keeps the value, of a timing the ratio.
+COUNTERS = [
+    ("counters.track_loop_steps_per_response", "Loop steps per response"),
+    ("counters.track_loop_steps_per_event", "Loop steps per event"),
+    ("counters.track_tasks_per_idle_connection", "Tasks per idle connection"),
+    ("counters.track_bytes_per_idle_connection", "Bytes per idle connection"),
+]
+TIMINGS = [
+    ("response.time_complete_2k_responses", "Complete 2k responses"),
+    (
+        "response.time_open_and_disconnect_300_connections",
+        "Open and disconnect 300 connections",
+    ),
+    ("response.time_stream_20k_events", "Stream 20k events"),
+    ("response.time_encode_event", "Encode an event"),
+    ("response.time_control_starlette_stream_20k_chunks", "Control: Starlette stream"),
+]
+LOG_COLUMNS = [
+    "Release",
+    "Released",
+    "Measured",
+    *[heading for _benchmark, heading in COUNTERS],
+    "Timings against",
+    *[heading for _benchmark, heading in TIMINGS],
+]
+# The table has to stay the last thing in the file: a new release is one appended line.
+LOG_HEADER = [
+    "# Performance of the releases",
+    "",
+    "One line per release, appended by `benchmarks/report.py log` in the `perf-log` workflow.",
+    "Do not edit by hand. How to read it: `TESTING.md`.",
+    "",
+    "- **Counts** are exact. They compare down the whole table, as long as the dependencies",
+    "  are the same: see the last point.",
+    '- **Timings** are ratios to the release in "Timings against", measured in alternating',
+    "  rounds in the same job. Above 1 means slower. `+` or `-` marks a difference that asv",
+    "  considers significant. Read the control first: it runs none of this library's code,",
+    "  so a ratio other than about 1.00 there means the run was disturbed.",
+    "- Every release is measured on a GitHub runner with Python 3.15 and the newest",
+    '  dependencies of the day in "Measured", not with those of its own time.',
+    "",
+    "| " + " | ".join(LOG_COLUMNS) + " |",
+    "|" + "---|" * len(LOG_COLUMNS),
+]
 
 
 def git(*args, **environment):
@@ -85,12 +140,15 @@ def compare(base, head):
     return table, verdict
 
 
+def cells(table):
+    """(change, before, after, ratio, benchmark) of every result row, as asv printed them."""
+    for line in table[2:]:
+        yield [cell.strip() for cell in line.strip("|").split("|")]
+
+
 def rows(table):
     """(change, ratio, benchmark) of every result row; rows without a ratio are left out."""
-    for line in table[2:]:
-        change, _before, _after, ratio, benchmark = [
-            cell.strip() for cell in line.strip("|").split("|")
-        ]
+    for change, _before, _after, ratio, benchmark in cells(table):
         try:
             # asv prefixes a ratio it does not consider significant with "~".
             yield change, float(ratio.lstrip("~")), benchmark
@@ -159,6 +217,74 @@ def report_noise(repetitions):
     )
 
 
+def log_line(release, released, measured, table, predecessor):
+    """The line of `release` in the log, from asv's comparison with its predecessor.
+
+    `predecessor=None` is for the first release of the log. It is the "before" side of the
+    first comparison, and it has no release to give a ratio to.
+    """
+    results = {
+        benchmark: (change, before, after, ratio)
+        for change, before, after, ratio, benchmark in cells(table)
+    }
+    value = 2 if predecessor else 1
+    counts = [results[benchmark][value] for benchmark, _heading in COUNTERS]
+    ratios = []
+    for benchmark, _heading in TIMINGS:
+        change, _before, _after, ratio = results[benchmark]
+        try:
+            # asv prefixes a ratio it does not consider significant with "~".
+            ratio = f"{float(ratio.lstrip('~')):.2f}"
+        except ValueError:
+            pass  # "n/a": the benchmark failed for one of the two releases
+        ratios.append(f"{ratio} {change}".strip() if predecessor else "")
+    line = [release, released, measured, *counts, predecessor or "", *ratios]
+    return "|" + "".join(f" {cell} |" if cell else " |" for cell in line)
+
+
+def recorded_releases(log_lines):
+    return {line.split("|")[1].strip() for line in log_lines if line.startswith("| v")}
+
+
+def releases_since(first):
+    tags = git("tag", "--list", "v*", "--merged", "HEAD", "--sort=version:refname")
+    tags = tags.split()
+    if first not in tags:
+        sys.exit(f"{first} is not a release tag in the history of HEAD")
+    return tags[tags.index(first) :]
+
+
+def record_releases(first, log):
+    """Appends the releases from `first` on that the log does not have yet."""
+    if not log.exists():
+        log.write_text("\n".join(LOG_HEADER) + "\n")
+    recorded = recorded_releases(log.read_text().splitlines())
+    measured = datetime.now(timezone.utc).date().isoformat()
+    releases = releases_since(first)
+    new_lines = []
+    for predecessor, release in zip(releases, releases[1:]):
+        if release in recorded:
+            continue
+        table, _verdict = compare(
+            git("rev-parse", predecessor + "^{commit}"),
+            git("rev-parse", release + "^{commit}"),
+        )
+        lines = []
+        for tag, against in ((predecessor, None), (release, predecessor)):
+            if tag not in recorded:
+                released = git("show", "--no-patch", "--format=%cs", tag + "^{commit}")
+                lines.append(log_line(tag, released, measured, table, against))
+                recorded.add(tag)
+        # One release at a time: what is measured is kept if a later release fails.
+        with log.open("a") as file:
+            file.write("\n".join(lines) + "\n")
+        new_lines += lines
+    if new_lines:
+        publish(["### Release log: new lines", "", *LOG_HEADER[-2:], *new_lines])
+    else:
+        publish(["### Release log: no release is missing"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -167,7 +293,16 @@ def main():
     compare_parser.add_argument("head", nargs="?", default="HEAD")
     noise_parser = commands.add_parser("noise", help="HEAD against a copy of itself")
     noise_parser.add_argument("--repetitions", type=int, default=10)
+    log_parser = commands.add_parser("log", help="releases missing from the log")
+    log_parser.add_argument("--since", default=FIRST_RELEASE, help="first release")
+    log_parser.add_argument("--output", type=Path, default=LOG, help="the log file")
     args = parser.parse_args()
+
+    if args.command == "log" and args.output == LOG and MACHINE != "ci":
+        sys.exit(
+            f"{LOG.name} is recorded in CI, so that all lines come from the same kind of"
+            " machine. To try the log here, pass --output with another file."
+        )
 
     if git("status", "--porcelain", "--", "../sse_starlette"):
         print("WARNING: sse_starlette has uncommitted changes. They are not measured.")
@@ -176,8 +311,10 @@ def main():
     )
     if args.command == "compare":
         report_comparison(args.base, args.head)
-    else:
+    elif args.command == "noise":
         report_noise(args.repetitions)
+    else:
+        record_releases(args.since, args.output)
 
 
 if __name__ == "__main__":

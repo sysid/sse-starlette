@@ -498,7 +498,8 @@ steps, tasks and bytes that one connection costs. If your change moves one of th
 the test fails. Update the budget in the same commit and explain the cost in the commit message.
 
 [TESTING.md](TESTING.md) describes all test layers, including how to compare the timings of a
-change with `main` (`make perf-compare`).
+change with `main` (`make perf-compare`). What each release cost is recorded in
+[benchmarks/releases.md](benchmarks/releases.md).
 
 <!-- Badges -->
 [pypi-image]: https://img.shields.io/pypi/v/sse-starlette.svg
