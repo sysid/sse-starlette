@@ -10,6 +10,7 @@ How this library is tested, what each kind of test is for, and what to do when o
 | Issue regressions | Does a fixed bug stay fixed? | `tests/test_issue{N}.py` | `make test-unit` | yes | yes |
 | Performance budgets | Did the cost of a connection change? | `tests/perf/test_budgets.py` | `make test-unit` | yes | yes |
 | Timings | How much faster or slower is this change than `main`? | `benchmarks/` | `make perf-compare` | yes, as a report | no |
+| Release log | What did each release cost, and how does it compare with the one before? | `benchmarks/releases.md` | `perf-log` workflow | no, started by hand after a release | no |
 | Integration | Does it work with a real uvicorn over a real socket? | `tests/integration/` | `make test-docker` | no, needs Docker | |
 | Experiments | Examples and multi-consumer runs that are not regular tests | `tests/experimentation/` | `make test-experimentation` | no | |
 
@@ -189,6 +190,51 @@ Its first run (2026-12-15, one runner) gave ratios from 0.95 to 1.03 and reporte
 50 comparisons as changed. One run is a sample, not a bound: repeat it before choosing a
 threshold.
 
+### Release log
+
+`benchmarks/releases.md` has one line per release: the four counts of the budgets, and the
+timings as ratios to the release before it. It answers what a pull request cannot: how the
+cost of a connection moved over many releases.
+
+```mermaid
+flowchart LR
+    TAG["release is tagged"] --> START["start the perf-log<br/>workflow by hand"]
+    START --> MEASURE["job: measure<br/>no write access"]
+    MEASURE --> EACH["for every release missing<br/>from the log: compare it<br/>with its predecessor"]
+    EACH --> PROPOSE["job: propose<br/>write access, runs no<br/>library code"]
+    PROPOSE --> PR[/"pull request with<br/>the new lines"/]
+    PR --> MERGE["review and merge"]
+```
+
+After a release, start the workflow: Actions, `perf-log`, "Run workflow". Nothing else is
+needed; it finds the releases that the log does not have.
+
+How a line comes about:
+
+- Every release is compared with its predecessor in one asv run, in alternating rounds on
+  the same runner. A ratio is therefore a comparison of two neighbours under the same
+  conditions, not of two measurements from different days.
+- The counts come from `benchmarks/benchmarks/counters.py`. It measures the same four numbers
+  as the budgets, a second time, because asv has to run it against old releases, where
+  `tests/perf/` does not exist. `tests/perf/test_release_log.py` fails when the two disagree.
+- The log is recorded in CI only, so that all lines come from the same kind of machine.
+  `benchmarks/report.py log` refuses to write to it elsewhere; `--output` with another file
+  lets you try it.
+
+How to read it:
+
+- **Counts** compare down the whole table.
+- **Timings** compare a release only with the one named in "Timings against". Read the
+  control column first, as in the table of a pull request.
+- Every release is measured with the dependencies of the day in "Measured", not with those of
+  its own time. A new Starlette or anyio can move a count without any change in this library.
+  Lines are never measured again, so such a step shows up between two lines measured on
+  different days; the budgets, which use the locked dependencies, tell the two cases apart.
+
+The `propose` job needs "Allow GitHub Actions to create and approve pull requests" in the
+repository settings. A pull request opened by a workflow does not start other workflows, so
+it shows no checks; it changes one Markdown file.
+
 ## Integration tests
 
 `make test-docker` builds the image from `Dockerfile` and starts uvicorn in a container. Three
@@ -212,14 +258,15 @@ example of a close handler. They need the extra dependency group
 | Change to task groups, locks, timeouts or the streaming loop | Run `make test-unit`; if a budget moves, follow the flow above. Then `make perf-compare` |
 | Change to an example in `examples/` | The example's test, if it has one |
 | New benchmark | `benchmarks/benchmarks/response.py`; the pull request then runs the noise job |
+| New release | Start the `perf-log` workflow and merge the pull request it opens |
 
 ## Known gaps
 
 - The integration tests do not run in CI, and `tests/integration/README.md` is out of date.
 - CI runs on Linux only. The budgets were measured on macOS and hold on Linux; the bytes per
   idle connection have a 2% tolerance to cover the difference between the two.
-- There is no record of timings per release yet. The budgets file has the history of the
-  counts from 4.0.0 on.
+- The release log has no column for a benchmark added later: its table is append-only, and
+  old lines would have to be measured again.
 - Nothing measures the library behind a real server under load: socket backpressure, memory
   of the whole process, many concurrent clients.
 - The noise of GitHub's runners for these benchmarks is known from a single run only.

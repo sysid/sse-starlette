@@ -1,0 +1,114 @@
+---
+name: perf-log
+
+# The release log, see TESTING.md. Started by hand after a release: it measures
+# the releases that benchmarks/releases.md does not have yet and proposes the
+# new lines as a pull request.
+#
+# On a pull request that changes the benchmarks or this file, only the
+# measuring is tried, on the newest release and into a scratch file.
+# workflow_dispatch works only for a workflow that is already on the default
+# branch, so this is the way to test a change before its merge.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'benchmarks/**'
+      - '!benchmarks/releases.md'
+      - '.github/workflows/perf-log.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure the releases missing from the log
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          # Full history and all tags: every release is built from clones of
+          # this checkout.
+          fetch-depth: 0
+          # This job runs old releases and whatever their dependencies are
+          # today. It gets no token: the write access is in the next job.
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+
+      - name: Record the missing releases
+        if: github.event_name == 'workflow_dispatch'
+        run: uv run --script benchmarks/report.py log
+
+      - name: Try the log on the newest release
+        if: github.event_name == 'pull_request'
+        run: |
+          previous="$(git tag --list 'v*' --merged HEAD \
+            --sort=-version:refname | sed -n 2p)"
+          uv run --script benchmarks/report.py log \
+            --since "$previous" --output "$RUNNER_TEMP/releases.md"
+
+      - name: Hand the log to the next job
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-log
+          path: benchmarks/releases.md
+          if-no-files-found: error
+
+  propose:
+    name: Propose the new lines as a pull request
+    if: github.event_name == 'workflow_dispatch'
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Fetch the log
+        uses: actions/download-artifact@v8
+        with:
+          name: release-log
+          path: benchmarks
+
+      # Needs "Allow GitHub Actions to create and approve pull requests" in the
+      # settings of the repository. Without it the branch is still pushed and
+      # the last command fails.
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(git status --porcelain -- benchmarks/releases.md)" ]; then
+            echo "No release is missing from the log." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="perf-log/$GITHUB_RUN_ID"
+          title="docs: record the performance of new releases"
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+          git add benchmarks/releases.md
+          git commit --message "$title"
+          git push origin "$branch"
+          body="New lines of benchmarks/releases.md, measured in run"
+          body="$body $GITHUB_RUN_ID of the perf-log workflow."
+          body="$body How to read them: TESTING.md."
+          gh pr create --base main --head "$branch" \
+            --title "$title" --body "$body"
