@@ -12,9 +12,10 @@ are deliberate divergences — DO NOT "fix" them without reading the rationale:
    Upstream short-circuits to ``await stream_response(send)`` and converts
    ``OSError`` into ``ClientDisconnect``, skipping ``listen_for_disconnect``.
    We keep ``_listen_for_disconnect`` running because it
-     (a) invokes ``client_close_handler_callable`` on disconnect,
-     (b) flips ``self.active = False`` so ``_ping`` and the cooperative
-         shutdown grace loop exit promptly.
+     (a) records the ``http.disconnect`` message that
+         ``client_close_handler_callable`` is then called with,
+     (b) ends the response as soon as ``http.disconnect`` arrives, even on an
+         idle stream; the fast path notices a disconnect only when a send fails.
    Adopting the upstream fast path would regress both features.
 
 2. ``_wrap_websocket_denial_send`` is inlined in this module rather than
@@ -260,7 +261,13 @@ class EventSourceResponse(Response):
         data_sender_callable: Async callable for push-based data sending.
         send_timeout: Timeout in seconds for individual data or heartbeat sends.
             Must be > 0; ``None`` means no limit.
-        client_close_handler_callable: Async callback on client disconnect.
+        client_close_handler_callable: Async callback awaited with the
+            ``http.disconnect`` message as soon as it arrives. The stream is
+            cancelled first, so nothing more is pulled or sent, and the handler runs
+            beside its teardown; neither waits for the other. Nothing but
+            ``close_handler_timeout`` cuts the handler short: not a sibling task, not
+            shutdown, not a cancellation from outside. The handler must not hand
+            items to the stream: nothing takes them any more.
         shutdown_event: Optional ``anyio.Event`` set by the library when server
             shutdown is detected. Generators can watch this event to send farewell
             messages and exit cooperatively instead of receiving CancelledError.
@@ -276,11 +283,17 @@ class EventSourceResponse(Response):
             Disconnect and shutdown wait for it too, so ``shutdown_grace_period`` plus
             ``cleanup_timeout`` should fit within the server's graceful shutdown
             timeout. Default: ``DEFAULT_CLEANUP_TIMEOUT``.
+        close_handler_timeout: Seconds to wait for
+            ``client_close_handler_callable``. On expiry the handler is cancelled and
+            a warning is logged. Must be >= 0; ``None`` means no limit. The handler
+            runs beside the iterator close, so a disconnect waits for the longer of
+            the two, not for their sum. Default: ``DEFAULT_CLOSE_HANDLER_TIMEOUT``.
     """
 
     DEFAULT_PING_INTERVAL = 15
     DEFAULT_SEPARATOR = "\r\n"
     DEFAULT_CLEANUP_TIMEOUT = 30.0
+    DEFAULT_CLOSE_HANDLER_TIMEOUT = 5.0
 
     def __init__(
         self,
@@ -302,6 +315,7 @@ class EventSourceResponse(Response):
         shutdown_event: Optional[anyio.Event] = None,
         shutdown_grace_period: float = 0,
         cleanup_timeout: Optional[float] = DEFAULT_CLEANUP_TIMEOUT,
+        close_handler_timeout: Optional[float] = DEFAULT_CLOSE_HANDLER_TIMEOUT,
     ) -> None:
         # Validate separator
         if sep not in (None, "\r\n", "\r", "\n"):
@@ -345,6 +359,13 @@ class EventSourceResponse(Response):
         self.ping_message_factory = ping_message_factory
 
         self.client_close_handler_callable = client_close_handler_callable
+        # The handler runs shielded (see _run_close_handler), so like the shielded
+        # aclose() it needs a deadline of its own. Not cleanup_timeout: that one is
+        # released as the budget of the iterator close, where 0 means "do not wait",
+        # and 0 here would cancel every handler at its first await.
+        if close_handler_timeout is not None and close_handler_timeout < 0:
+            raise ValueError("close_handler_timeout must be >= 0")
+        self._close_handler_timeout = close_handler_timeout
 
         # Cooperative shutdown (Issue #167): Allow generators to send farewell
         # events before force-cancellation. The grace period should be less than
@@ -361,6 +382,8 @@ class EventSourceResponse(Response):
         if cleanup_timeout is not None and cleanup_timeout < 0:
             raise ValueError("cleanup_timeout must be >= 0")
         self._cleanup_timeout = cleanup_timeout
+        # Cancel scope of the race of the response tasks, set by __call__.
+        self._race_scope: Optional[anyio.CancelScope] = None
         # Set once _stream_response has entered the body; None if it never got there.
         self._entered_iterator: Optional[AsyncIterator[Any]] = None
 
@@ -371,7 +394,7 @@ class EventSourceResponse(Response):
         # unknown state and another send could block shutdown, so none is attempted.
         self._response_started = False
         self._response_complete = False
-        self._client_disconnected = False
+        self._disconnect_message: Optional[Message] = None
         self._send_interrupted = False
         # https://github.com/sysid/sse-starlette/pull/55#issuecomment-1732374113
         self._send_lock = anyio.Lock()
@@ -393,6 +416,23 @@ class EventSourceResponse(Response):
 
     async def _send_with_timeout(self, send: Send, message: Message) -> None:
         """Send one ASGI message, applying the response's per-send timeout."""
+        # Rule: once the race is cancelled, no new send may start. The race is the
+        # task group in __call__ whose first finished task cancels the others;
+        # self._race_scope is its cancel scope.
+        #
+        # The cancellation alone does not enforce it. anext() of a sync iterator
+        # returns its item even after the race is cancelled (the worker thread is
+        # shielded), so the next await to see the cancellation would be send(). A
+        # server may also answer a send to a gone client with OSError before any
+        # checkpoint, and that error, not the cancellation, then leaves the task.
+        #
+        # The guard sits before the try: when it raises, no send has started, so
+        # _send_interrupted stays False and the closing frame can still go out.
+        # checkpoint_if_cancelled() alone would be correct, but it is a coroutine
+        # call per event and cost a fifth of the send path; reading the plain bool
+        # self._race_scope.cancel_called first skips it while the stream runs.
+        if self._race_scope is not None and self._race_scope.cancel_called:
+            await anyio.lowlevel.checkpoint_if_cancelled()
         try:
             with anyio.move_on_after(self.send_timeout) as cancel_scope:
                 await send(message)
@@ -405,14 +445,14 @@ class EventSourceResponse(Response):
             raise SendTimeoutError()
 
     async def _close_body_iterator(self) -> None:
-        """Close the body once, after every task of the response has finished.
+        """Close the body once, after every task of the race has finished.
 
         Runs on every end of the stream: normal end, client disconnect, shutdown,
         encoding or send failure, and cancellation from outside, including one that
         lands during the start send. Encoding and send failures leave an async
         generator suspended at yield; cancellation finalizes it but leaves e.g. an
         AnyIO memory receive stream open, so an external producer would never learn
-        the client is gone. Closing only after the task group has exited means a
+        the client is gone. Closing only after the race group has exited means a
         ``data_sender_callable`` producer has finished its cancel handler before its
         stream is closed under it, and nothing can race with ``__anext__``. The
         iterable's own aclose() comes first because it may release more than the
@@ -484,18 +524,63 @@ class EventSourceResponse(Response):
 
         Divergence #1 (see module docstring): kept unconditionally instead of
         adopting Starlette's ASGI 2.4 ``OSError → ClientDisconnect`` fast path,
-        because this loop drives ``client_close_handler_callable`` and flips
-        ``self.active = False`` for ``_ping`` and the shutdown grace loop.
+        because this loop is the only way to notice a disconnect on an idle
+        stream.
+
+        It only records the message; ``__call__`` then starts
+        ``_run_close_handler`` and cancels the stream.
         """
         while self.active:
             message = await receive()
             if message["type"] == "http.disconnect":
                 self.active = False
-                self._client_disconnected = True
+                self._disconnect_message = message
                 logger.debug("Got event: http.disconnect. Stop streaming.")
-                if self.client_close_handler_callable:
-                    await self.client_close_handler_callable(message)
                 break
+
+    async def _run_close_handler(self) -> None:
+        """Await ``client_close_handler_callable`` if the client has disconnected.
+
+        ``__call__`` runs two nested task groups. The inner one, the race, holds the
+        response tasks; the first to finish cancels the others. The outer one holds
+        only this handler, which the disconnect listener starts there.
+
+        Nothing but ``close_handler_timeout`` stops the handler:
+
+        - It is outside the race, so neither a finished response task nor the exit
+          signal cancels it.
+        - It is shielded, because the outer group is still cancelled when a race
+          task raises or the server cancels the request.
+        - So the timeout is the only limit left; without it a hung handler would
+          hold the response open forever.
+
+        Why the outer group, and not one of the two obvious places:
+
+        - After the race: a sync iterator blocked in its worker thread, e.g. on
+          ``queue.get()``, keeps the race from exiting, because anyio waits for the
+          thread. If the handler is what would put the stop item into that queue,
+          it never starts, and the iterator never wakes: deadlock.
+        - Inside the race, as up to 3.8.0: the race then exits only after the
+          handler returns, and ``_close_body_iterator()`` runs only after the race.
+          If the handler waits for a producer that stops only once the iterator is
+          closed, both wait for each other until ``close_handler_timeout`` fires.
+
+        In the outer group the handler runs beside both the race teardown and the
+        iterator close, so neither waits for the other.
+        """
+        if self._disconnect_message is None or not self.client_close_handler_callable:
+            return
+        with anyio.move_on_after(
+            self._close_handler_timeout, shield=True
+        ) as handler_scope:
+            await self.client_close_handler_callable(self._disconnect_message)
+        # cancel_called, not cancelled_caught: a handler that swallows the
+        # cancellation has still been cut short.
+        if handler_scope.cancel_called:
+            logger.warning(
+                "client_close_handler_callable cancelled after %s seconds",
+                self._close_handler_timeout,
+            )
 
     @staticmethod
     async def _listen_for_exit_signal() -> None:
@@ -583,11 +668,32 @@ class EventSourceResponse(Response):
                     )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Entrypoint for Starlette's ASGI contract. We spin up tasks:
-        - _stream_response to push events
-        - _ping to keep the connection alive
-        - _listen_for_exit_signal to respond to server shutdown
-        - _listen_for_disconnect to respond to client disconnect
+        """Entrypoint for Starlette's ASGI contract.
+
+        A HEAD request gets headers and an empty body, no stream. Any other request
+        runs the race, a task group of:
+
+        - ``_stream_response``: sends the events, then the closing empty body
+        - ``_ping``: sends keep-alive comments; not started if ``ping_interval`` is 0
+        - ``_listen_for_exit_signal_with_grace``: waits for server shutdown
+        - ``_listen_for_disconnect``: waits for the client to go away
+        - ``data_sender_callable``, if given: the user's producer
+
+        Every task but ``data_sender_callable`` cancels the race when it returns, so
+        the first of them to finish stops all the others wherever they are. Work
+        that must run to completion therefore lives outside the race:
+
+        - ``client_close_handler_callable`` runs in an outer task group, shielded.
+          The disconnect listener schedules it as it cancels the race, so it runs
+          beside the teardown below; see ``_run_close_handler``.
+        - Once the race has exited, the body iterator is closed.
+        - Leaving the outer group then waits for the handler, if it still runs.
+        - If the exit signal stopped the stream before its closing empty body, that
+          body is sent now; not after a disconnect or an interrupted send.
+        - Last, the background task runs, if one is set.
+
+        The last two steps are skipped when the race or the close handler raised:
+        the error leaves ``__call__`` before them.
         """
         # WebSocket denial parity with Starlette's StreamingResponse: a
         # streaming response on a websocket scope must wrap send so message
@@ -628,34 +734,62 @@ class EventSourceResponse(Response):
         # v4 wraps task-group failures in ExceptionGroup; user middleware
         # expects the bare exception.
         with collapse_excgroups():
-            try:
-                async with anyio.create_task_group() as task_group:
-                    # https://trio.readthedocs.io/en/latest/reference-core.html#custom-supervisors
-                    async def cancel_on_finish(coro: Callable[[], Awaitable[None]]):
-                        await coro()
-                        task_group.cancel_scope.cancel()
+            # Outer group: holds at most one task, the close handler, which the
+            # disconnect listener starts here. Outside the race, the handler runs
+            # beside the race teardown and the iterator close in the finally below,
+            # so neither waits for the other. Awaiting it after the race or inside
+            # it deadlocks; _run_close_handler explains both cases.
+            async with anyio.create_task_group() as handler_group:
+                # Collapsed here too: an error of the race and one of the handler
+                # then leave __call__ side by side in one group, not nested.
+                with collapse_excgroups():
+                    try:
+                        async with anyio.create_task_group() as task_group:
+                            self._race_scope = task_group.cancel_scope
 
-                    task_group.start_soon(
-                        cancel_on_finish, lambda: self._stream_response(send)
-                    )
-                    # ping_interval == 0 disables keep-alive pings entirely (#206)
-                    if self._ping_interval > 0:
-                        task_group.start_soon(
-                            cancel_on_finish, lambda: self._ping(send)
-                        )
-                    task_group.start_soon(
-                        cancel_on_finish, self._listen_for_exit_signal_with_grace
-                    )
+                            # https://trio.readthedocs.io/en/latest/reference-core.html#custom-supervisors
+                            async def cancel_on_finish(
+                                coro: Callable[[], Awaitable[None]],
+                            ):
+                                await coro()
+                                task_group.cancel_scope.cancel()
 
-                    if self.data_sender_callable:
-                        task_group.start_soon(self.data_sender_callable)
+                            # noinspection async-call
+                            task_group.start_soon(
+                                cancel_on_finish, lambda: self._stream_response(send)
+                            )
+                            # ping_interval == 0 disables keep-alive pings entirely (#206)
+                            if self._ping_interval > 0:
+                                # noinspection async-call
+                                task_group.start_soon(
+                                    cancel_on_finish, lambda: self._ping(send)
+                                )
+                            # noinspection async-call
+                            task_group.start_soon(
+                                cancel_on_finish,
+                                self._listen_for_exit_signal_with_grace,
+                            )
 
-                    # Wait for the client to disconnect last
-                    task_group.start_soon(
-                        cancel_on_finish, lambda: self._listen_for_disconnect(receive)
-                    )
-            finally:
-                await self._close_body_iterator()
+                            if self.data_sender_callable:
+                                # noinspection async-call
+                                task_group.start_soon(self.data_sender_callable)
+
+                            async def listen_for_disconnect() -> None:
+                                await self._listen_for_disconnect(receive)
+                                # No await up to the cancel in cancel_on_finish: the
+                                # stream is cancelled before the handler's first
+                                # step, so nothing more is pulled from the generator
+                                # or sent to the gone client meanwhile.
+                                # noinspection async-call
+                                handler_group.start_soon(self._run_close_handler)
+
+                            # Wait for the client to disconnect last
+                            # noinspection async-call
+                            task_group.start_soon(
+                                cancel_on_finish, listen_for_disconnect
+                            )
+                    finally:
+                        await self._close_body_iterator()
 
         # The exit signal cancels _stream_response while it waits for the next event,
         # before it sends the closing body. Without one the ASGI server sees a started
@@ -665,7 +799,7 @@ class EventSourceResponse(Response):
         if (
             self._response_started
             and not self._response_complete
-            and not self._client_disconnected
+            and self._disconnect_message is None
             and not self._send_interrupted
         ):
             try:

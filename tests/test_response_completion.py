@@ -15,6 +15,7 @@ Two ways it went missing:
 
 import asyncio
 import socket
+import time
 
 import anyio
 import httpx2 as httpx
@@ -120,6 +121,69 @@ async def test_exitSignal_whenStreamIsOpen_thenClosingBodyIsSent():
     assert sent[0]["type"] == "http.response.start"
     assert sent[-1] == FINAL
     assert _closing_messages(sent) == [FINAL]
+
+
+@pytest.mark.anyio
+async def test_exitSignal_whenSyncIteratorYieldsAfterIt_thenItemIsNotSentAndClosingBodyIs():
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    def sync_events():
+        yield {"data": "first"}
+        # Runs in a worker thread whose wait is shielded: the exit signal cancels the
+        # stream meanwhile, and anext() still returns the item afterwards.
+        time.sleep(WATCHER_DETECT_TIMEOUT + 0.2)
+        yield {"data": "late"}
+
+    async def trigger_exit():
+        await anyio.sleep(0.1)
+        AppStatus.should_exit = True
+
+    with anyio.fail_after(WATCHER_DETECT_TIMEOUT + 2):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(trigger_exit)
+            await EventSourceResponse(sync_events(), ping=0)(
+                SCOPE, _blocking_receive, send
+            )
+
+    # A cancelled stream starts no further send, and a send that never started
+    # leaves the transport intact, so the closing body is still owed.
+    bodies = [m["body"] for m in sent if m["type"] == "http.response.body"]
+    assert bodies == [b"data: first\r\n\r\n", b""]
+    assert sent[-1] == FINAL
+
+
+@pytest.mark.anyio
+async def test_stream_whenNotCancelled_thenNoCancellationCheckPerEvent(monkeypatch):
+    # Guards the cost of the hot path, not behaviour: the check that keeps a
+    # cancelled stream from starting a send (see the test above) is an extra
+    # coroutine call. Made before every send it cost 0.5 us per event, a fifth of
+    # the library's share. Only a cancelled stream needs it.
+    checks = 0
+    checkpoint_if_cancelled = anyio.lowlevel.checkpoint_if_cancelled
+
+    async def counting_checkpoint():
+        nonlocal checks
+        checks += 1
+        await checkpoint_if_cancelled()
+
+    monkeypatch.setattr(anyio.lowlevel, "checkpoint_if_cancelled", counting_checkpoint)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def events():
+        for number in range(3):
+            yield {"data": number}
+
+    with anyio.fail_after(2):
+        await EventSourceResponse(events(), ping=0)(SCOPE, _blocking_receive, send)
+
+    assert len(sent) == 5  # start, three events, closing body
+    assert checks == 0
 
 
 @pytest.mark.anyio

@@ -259,7 +259,9 @@ After the stream ends, the response also awaits the body iterator's `aclose()`, 
 `cleanup_timeout`. A finished async generator or a memory stream closes at once, but a class-based
 iterable whose `aclose()` does network I/O can take that long. Open responses close concurrently,
 so budget `shutdown_grace_period + cleanup_timeout` within the server's graceful shutdown timeout,
-or lower `cleanup_timeout`.
+or lower `cleanup_timeout`. A `client_close_handler_callable` that is still running when shutdown
+begins has its own deadline, `close_handler_timeout`. It runs beside the iterator close, so budget
+the longer of the two, not their sum.
 
 Without `shutdown_event` (the default), behavior is identical to previous versions: immediate
 cancellation on server shutdown.
@@ -276,9 +278,11 @@ cancellation on server shutdown.
 | `send_timeout` | `float` | `None` | Send operation timeout in seconds; must be `> 0` (`None` = no limit) |
 | `headers` | `dict` | `None` | Additional HTTP headers |
 | `ping_message_factory` | `Callable` | `None` | Custom ping message creator |
+| `client_close_handler_callable` | `Callable` | `None` | Async callback awaited with the `http.disconnect` message as soon as it arrives. The stream is cancelled first and torn down beside the handler; neither waits for the other. The handler runs to completion: only `close_handler_timeout` cuts it short, not shutdown and not the server cancelling the request. See [Close handler](#close-handler) |
 | `shutdown_event` | `anyio.Event` | `None` | Event set by library on server shutdown |
 | `shutdown_grace_period` | `float` | `0` | Seconds to wait after setting `shutdown_event` before force-cancel |
 | `cleanup_timeout` | `float` | `30.0` | Seconds to wait for the body iterator's `aclose()`, which runs once the stream has ended for any reason, then cancel it and log a warning (`None` = no limit). Cannot stop a nested shield or a blocking call |
+| `close_handler_timeout` | `float` | `5.0` | Seconds to wait for `client_close_handler_callable`, then cancel it and log a warning (`None` = no limit) |
 
 ### Client Disconnection
 
@@ -299,6 +303,41 @@ async def monitored_stream(request):
         print("Stream cancelled")
         raise
 ```
+
+### Close Handler
+
+`client_close_handler_callable` is for cleanup that belongs to the connection, not to the
+generator: remove the client from a registry, write an audit record, release a lease.
+
+```python
+async def on_close(message):
+    await registry.remove(client_id)
+
+return EventSourceResponse(
+    generate(),
+    client_close_handler_callable=on_close,
+    close_handler_timeout=5.0,
+)
+```
+
+When `http.disconnect` arrives, the stream is cancelled and the handler starts, in that order and
+without delay. The handler then runs beside the teardown of the stream:
+
+- The generator sees `CancelledError` at its `await` and its `finally` runs. The handler does not
+  have to stop it.
+- Nothing cuts the handler short but `close_handler_timeout`: no shutdown signal, no error in the
+  stream, no cancellation by the server. On expiry it is cancelled and a warning is logged.
+- The response returns once both the handler and the teardown are done.
+
+**Do not hand items to the stream from the handler.** Nothing reads them any more. An
+`await send_stream.send(...)` into a rendezvous or a full channel blocks until
+`close_handler_timeout` expires, and the rest of the handler is skipped. Drop the signal, or use
+`send_nowait()` and accept `WouldBlock`. `tests/experimentation/test_close_handler_sentinel.py`
+shows the failure and both remedies.
+
+**Do not use in the handler what the generator's `finally` releases.** The two run concurrently, so
+after its first `await` the handler may find a connection or session from the generator's cleanup
+already closed. Release such a resource in one place only: the generator's `finally` or the handler.
 
 ## Testing
 
