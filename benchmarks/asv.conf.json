@@ -1,0 +1,19 @@
+{
+    "version": 1,
+    "project": "sse-starlette",
+    "project_url": "https://github.com/sysid/sse-starlette",
+    "repo": "..",
+    "branches": ["main"],
+    "environment_type": "virtualenv",
+    "pythons": ["3.15"],
+    "benchmark_dir": "benchmarks",
+    "env_dir": ".asv/env",
+    "results_dir": ".asv/results",
+    "html_dir": ".asv/html",
+    "build_command": [
+        "python -m pip wheel --no-deps -w {build_cache_dir} {build_dir}"
+    ],
+    "install_command": [
+        "in-dir={env_dir} python -m pip install {wheel_file}"
+    ]
+}

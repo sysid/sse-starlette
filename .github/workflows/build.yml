@@ -15,6 +15,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      # One failing version must not cancel the others: which versions fail
+      # is the first thing to know about a failure.
+      fail-fast: false
       matrix:
         python-version: ['3.11', '3.12', '3.13', '3.14', '3.15']
 

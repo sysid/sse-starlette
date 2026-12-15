@@ -15,3 +15,4 @@ tags
 __pycache__/
 venv
 .envrc
+benchmarks/.asv/

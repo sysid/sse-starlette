@@ -1,0 +1,88 @@
+---
+name: perf
+
+# Timings with asv, see TESTING.md. Nothing here fails a pull request because of a timing:
+# the jobs write tables to the job summary and fail only when the benchmarks cannot run.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      repetitions:
+        description: 'Repetitions of the noise run (HEAD against a copy of itself)'
+        default: '10'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Timings against the base branch
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          # Full history: asv needs the base commit and builds from clones of this checkout.
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+
+      - name: Compare the pull request with its base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: uv run --script benchmarks/report.py compare "origin/$BASE_REF" HEAD
+
+  noise:
+    name: Noise of the runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # On a pull request the noise run is only needed when the benchmarks themselves
+      # change: both sides of the comparison above then run the new benchmarks, and the
+      # question is how much they scatter.
+      - name: Decide whether the noise run is needed
+        id: needed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "origin/$BASE_REF...HEAD" -- benchmarks .github/workflows/perf.yml; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install uv
+        if: steps.needed.outputs.run == 'true'
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python
+        if: steps.needed.outputs.run == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+
+      - name: Compare HEAD with a copy of itself
+        if: steps.needed.outputs.run == 'true'
+        env:
+          REPETITIONS: ${{ inputs.repetitions || '10' }}
+        run: uv run --script benchmarks/report.py noise --repetitions "$REPETITIONS"
