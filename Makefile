@@ -98,6 +98,14 @@ test-docker:  ## test-docker (docker desktop: advanced settings)
 		echo "Skipping tests: /var/run/docker.sock does not exist."; \
 	fi
 
+.PHONY: perf-compare
+perf-compare:  ## timings of HEAD against BASE (default: main); measures commits, not the working tree
+	uv run --script benchmarks/report.py compare $(or $(BASE),main) HEAD
+
+.PHONY: perf-noise
+perf-noise:  ## timings of HEAD against a copy of itself: the noise of this machine
+	uv run --script benchmarks/report.py noise
+
 
 ################################################################################
 # Code Quality \

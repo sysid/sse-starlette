@@ -491,6 +491,9 @@ contributor footprint small. See `tests/experimentation/` for the tests it enabl
 steps, tasks and bytes that one connection costs. If your change moves one of these numbers,
 the test fails. Update the budget in the same commit and explain the cost in the commit message.
 
+[TESTING.md](TESTING.md) describes all test layers, including how to compare the timings of a
+change with `main` (`make perf-compare`).
+
 <!-- Badges -->
 [pypi-image]: https://img.shields.io/pypi/v/sse-starlette.svg
 [pypi-url]: https://pypi.org/project/sse-starlette/
