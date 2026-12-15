@@ -364,7 +364,7 @@ sequenceDiagram
 | Task | State |
 |---|---|
 | `_stream_response` | cancelled; a cancelled stream starts no further send (Send Paths) |
-| generator | cancelled in `anext()`; a sync iterator only once its worker thread returns |
+| generator | cancelled in `anext()`, or left at its `yield` if it had just produced an item and then closed by `aclose()`; a sync iterator only once its worker thread returns |
 | `_ping` | cancelled, including a ping send blocked by backpressure |
 | exit listener, grace period | cancelled |
 | `data_sender_callable` | cancelled |
