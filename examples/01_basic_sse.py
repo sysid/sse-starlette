@@ -66,9 +66,10 @@ async def generate_endless_stream(request: Request) -> AsyncGenerator[dict, None
             counter += 1
             yield {"data": f"Event #{counter}", "id": str(counter)}
             await asyncio.sleep(0.5)
-    except asyncio.CancelledError:
-        logger.info(f"Client disconnected after receiving {counter} events")
-        raise
+    finally:
+        # finally, not `except CancelledError`: a generator suspended at its yield
+        # is closed with GeneratorExit.
+        logger.info(f"Stream closed after {counter} events")
 
 
 # Starlette implementation

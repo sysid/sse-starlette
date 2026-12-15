@@ -171,9 +171,9 @@ async def robust_stream(request):
                 break
             yield {"data": f"Item {i}"}
             await asyncio.sleep(0.5)
-    except asyncio.CancelledError:
-        # Client disconnected - perform cleanup
-        raise
+    finally:
+        # Cleanup goes here: it runs however the stream ends
+        pass
 
 return EventSourceResponse(
     robust_stream(request),
@@ -181,6 +181,11 @@ return EventSourceResponse(
     headers={"Cache-Control": "no-cache"}
 )
 ```
+
+**Put cleanup in `finally`, not in `except CancelledError`.** When a stream is cut short (client
+disconnect, server shutdown, send timeout), the generator ends in one of two ways: with
+`CancelledError` if it is waiting at an `await`, or with `GeneratorExit` if it is suspended at a
+`yield`. Which of the two it is depends on timing. Only `finally` runs in both cases.
 
 ### Memory Channels Alternative
 
@@ -213,7 +218,7 @@ open across responses, pass a `receive_channel.clone()` instead.
 
 ### Cooperative Shutdown
 
-By default, generators receive `CancelledError` immediately when the server shuts down. With
+By default, generators are cancelled immediately when the server shuts down. With
 cooperative shutdown, generators can detect the shutdown signal, send farewell events to clients,
 and exit gracefully within a configurable grace period.
 
@@ -233,9 +238,10 @@ async def graceful_stream(request):
                     await shutdown_event.wait()
             # Shutdown detected — send farewell event
             yield {"event": "shutdown", "data": "Server is shutting down"}
-        except anyio.get_cancelled_exc_class():
-            # Grace period expired — generator force-cancelled
-            raise
+        finally:
+            # Cleanup goes here. It also runs when the grace period expired
+            # and the generator was force-cancelled.
+            pass
 
     return EventSourceResponse(
         generate(),
@@ -323,8 +329,8 @@ return EventSourceResponse(
 When `http.disconnect` arrives, the stream is cancelled and the handler starts, in that order and
 without delay. The handler then runs beside the teardown of the stream:
 
-- The generator sees `CancelledError` at its `await` and its `finally` runs. The handler does not
-  have to stop it.
+- The generator is cancelled at its `await`, or closed at its `yield`, and its `finally` runs. The
+  handler does not have to stop it.
 - Nothing cuts the handler short but `close_handler_timeout`: no shutdown signal, no error in the
   stream, no cancellation by the server. On expiry it is cancelled and a warning is logged.
 - The response returns once both the handler and the teardown are done.

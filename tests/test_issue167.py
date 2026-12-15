@@ -142,17 +142,19 @@ class TestIssue167ShutdownEvent:
         """Generator that ignores shutdown_event must be force-cancelled
         after grace period expires."""
         shutdown_event = anyio.Event()
-        was_cancelled = False
+        generator_stopped = False
+        stopped_by_library = False
 
         async def gen():
-            nonlocal was_cancelled
+            nonlocal generator_stopped
             try:
                 while True:  # deliberately ignores shutdown_event
                     yield {"data": "tick"}
                     await anyio.sleep(0.1)
-            except anyio.get_cancelled_exc_class():
-                was_cancelled = True
-                raise
+            finally:
+                # Not `except CancelledError`: the force-cancel ends the generator with
+                # CancelledError in its sleep, or with GeneratorExit at its yield.
+                generator_stopped = True
 
         async def mock_send(*args, **kwargs):
             pass
@@ -189,25 +191,31 @@ class TestIssue167ShutdownEvent:
                 # Wait for watcher + grace period + margin
                 await anyio.sleep(WATCHER_DETECT_TIMEOUT + grace_period + 0.5)
                 # If force-cancel worked, run_response should have finished
-                # and we should be able to cancel the outer group cleanly
+                # and we should be able to cancel the outer group cleanly.
+                # Read the flag first: the test's own cancel stops the generator too.
+                stopped_by_library = generator_stopped
                 tg.cancel_scope.cancel()
 
         assert shutdown_event.is_set(), "Event must be set even if generator ignores it"
-        assert was_cancelled, "Generator must be force-cancelled after grace period"
+        assert stopped_by_library, (
+            "Generator must be force-cancelled after grace period"
+        )
 
     async def test_noShutdownEvent_whenShutdownDetected_thenImmediateCancel(self):
         """Without shutdown_event, behavior is identical to pre-#167: immediate cancel."""
-        was_cancelled = False
+        generator_stopped = False
+        stopped_by_library = False
 
         async def gen():
-            nonlocal was_cancelled
+            nonlocal generator_stopped
             try:
                 while True:
                     yield {"data": "tick"}
                     await anyio.sleep(0.1)
-            except anyio.get_cancelled_exc_class():
-                was_cancelled = True
-                raise
+            finally:
+                # Not `except CancelledError`: the cancel ends the generator with
+                # CancelledError in its sleep, or with GeneratorExit at its yield.
+                generator_stopped = True
 
         async def mock_send(*args, **kwargs):
             pass
@@ -236,9 +244,11 @@ class TestIssue167ShutdownEvent:
                 AppStatus.should_exit = True
                 # Should cancel quickly (watcher poll + small margin, no grace period)
                 await anyio.sleep(WATCHER_DETECT_TIMEOUT + 0.3)
+                # Read the flag first: the test's own cancel stops the generator too.
+                stopped_by_library = generator_stopped
                 tg.cancel_scope.cancel()
 
-        assert was_cancelled, (
+        assert stopped_by_library, (
             "Generator must be cancelled immediately (no grace period)"
         )
 
@@ -247,17 +257,19 @@ class TestIssue167ShutdownEvent:
     ):
         """With shutdown_event but grace_period=0, event IS set but cancel is immediate."""
         shutdown_event = anyio.Event()
-        was_cancelled = False
+        generator_stopped = False
+        stopped_by_library = False
 
         async def gen():
-            nonlocal was_cancelled
+            nonlocal generator_stopped
             try:
                 while True:
                     yield {"data": "tick"}
                     await anyio.sleep(0.1)
-            except anyio.get_cancelled_exc_class():
-                was_cancelled = True
-                raise
+            finally:
+                # Not `except CancelledError`: the cancel ends the generator with
+                # CancelledError in its sleep, or with GeneratorExit at its yield.
+                generator_stopped = True
 
         async def mock_send(*args, **kwargs):
             pass
@@ -289,10 +301,12 @@ class TestIssue167ShutdownEvent:
 
                 AppStatus.should_exit = True
                 await anyio.sleep(WATCHER_DETECT_TIMEOUT + 0.3)
+                # Read the flag first: the test's own cancel stops the generator too.
+                stopped_by_library = generator_stopped
                 tg.cancel_scope.cancel()
 
         assert shutdown_event.is_set(), "Event must be set even with grace_period=0"
-        assert was_cancelled, "Cancel must be immediate with grace_period=0"
+        assert stopped_by_library, "Cancel must be immediate with grace_period=0"
 
     def test_shutdownGracePeriod_whenNegative_thenRaisesValueError(self):
         """Negative shutdown_grace_period must be rejected."""

@@ -53,6 +53,9 @@ Conventions:
 - A bug fix comes with a test in `tests/test_issue{N}.py` that fails without the fix.
 - `tests/conftest.py` resets `AppStatus` and the per-thread shutdown state around every test,
   and runs the tests on asyncio only. Trio is not tested.
+- A test that checks whether the library stopped a generator records it in the generator's
+  `finally` and reads the record before its own cancel. `except CancelledError` misses a
+  generator that is closed at its `yield`, and the test's own cancel stops the generator too.
 - `make test-unit` fails below 85% coverage (`pyproject.toml`).
 
 ## Performance
