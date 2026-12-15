@@ -10,7 +10,7 @@ How this library is tested, what each kind of test is for, and what to do when o
 | Issue regressions | Does a fixed bug stay fixed? | `tests/test_issue{N}.py` | `make test-unit` | yes | yes |
 | Performance budgets | Did the cost of a connection change? | `tests/perf/test_budgets.py` | `make test-unit` | yes | yes |
 | Timings | How much faster or slower is this change than `main`? | `benchmarks/` | `make perf-compare` | yes, as a report | no |
-| Release log | What did each release cost, and how does it compare with the one before? | `benchmarks/releases.md` | `perf-log` workflow | no, started by hand after a release | no |
+| Release log | What did each release cost, and how does it compare with the one before? | `benchmarks/releases.md` | `perf-log` workflow, then `make perf-log-fetch` | no, started by hand after a release | no |
 | Integration | Does it work with a real uvicorn over a real socket? | `tests/integration/` | `make test-docker` | no, needs Docker | |
 | Experiments | Examples and multi-consumer runs that are not regular tests | `tests/experimentation/` | `make test-experimentation` | no | |
 
@@ -199,15 +199,23 @@ cost of a connection moved over many releases.
 ```mermaid
 flowchart LR
     TAG["release is tagged"] --> START["start the perf-log<br/>workflow by hand"]
-    START --> MEASURE["job: measure<br/>no write access"]
-    MEASURE --> EACH["for every release missing<br/>from the log: compare it<br/>with its predecessor"]
-    EACH --> PROPOSE["job: propose<br/>write access, runs no<br/>library code"]
-    PROPOSE --> PR[/"pull request with<br/>the new lines"/]
-    PR --> MERGE["review and merge"]
+    START --> EACH["for every release missing<br/>from the log: compare it<br/>with its predecessor"]
+    EACH --> ARTIFACT[/"artifact: the log<br/>with the new lines"/]
+    ARTIFACT --> FETCH["make perf-log-fetch<br/>in a clone"]
+    FETCH --> COMMIT["check the diff<br/>and commit"]
 ```
 
-After a release, start the workflow: Actions, `perf-log`, "Run workflow". Nothing else is
-needed; it finds the releases that the log does not have.
+After a release:
+
+1. Start the workflow: Actions, `perf-log`, "Run workflow". It finds the releases that the
+   log does not have.
+2. When it has finished, run `make perf-log-fetch` on `main`. It replaces
+   `benchmarks/releases.md` by the log of the newest run.
+3. Check the new lines with `git diff` and commit them.
+
+The workflow has read access only. It runs old releases with the dependencies of today, so
+it gets no right to push or to open a pull request; the log reaches the repository through
+a commit made by a person.
 
 How a line comes about:
 
@@ -230,10 +238,6 @@ How to read it:
   its own time. A new Starlette or anyio can move a count without any change in this library.
   Lines are never measured again, so such a step shows up between two lines measured on
   different days; the budgets, which use the locked dependencies, tell the two cases apart.
-
-The `propose` job needs "Allow GitHub Actions to create and approve pull requests" in the
-repository settings. A pull request opened by a workflow does not start other workflows, so
-it shows no checks; it changes one Markdown file.
 
 ## Integration tests
 
@@ -258,7 +262,7 @@ example of a close handler. They need the extra dependency group
 | Change to task groups, locks, timeouts or the streaming loop | Run `make test-unit`; if a budget moves, follow the flow above. Then `make perf-compare` |
 | Change to an example in `examples/` | The example's test, if it has one |
 | New benchmark | `benchmarks/benchmarks/response.py`; the pull request then runs the noise job |
-| New release | Start the `perf-log` workflow and merge the pull request it opens |
+| New release | Start the `perf-log` workflow, then `make perf-log-fetch` and commit |
 
 ## Known gaps
 
