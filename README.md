@@ -341,6 +341,29 @@ without delay. The handler then runs beside the teardown of the stream:
 `send_nowait()` and accept `WouldBlock`. `tests/experimentation/test_close_handler_sentinel.py`
 shows the failure and both remedies.
 
+**A sync iterator blocked in `queue.get()` needs the handler to wake it.** A sync iterable runs in
+a worker thread, and a thread cannot be cancelled: after a disconnect the response stays open
+until the iterator returns. If it waits for an item, put a stop item from the handler:
+
+```python
+events = queue.Queue()  # maxsize=0: unbounded, put() never blocks
+
+def generate():
+    while (item := events.get()) is not None:
+        yield {"data": item}
+
+async def on_close(message):
+    events.put(None)  # wakes the blocked get()
+```
+
+This works because the handler starts as soon as the disconnect arrives, not after the teardown
+of the stream. It does not break the rule above: `queue.Queue()` defaults to `maxsize=0`, which
+means unbounded, so `put()` returns at once. Mind the opposite meaning in anyio, where
+`max_buffer_size=0` is a rendezvous channel. With a bounded queue, use `put_nowait()` and ignore
+`queue.Full`: a full queue means `get()` is not blocked. Without a handler, poll with
+`get(timeout=...)` and check a stop flag. Asserted by
+`test_closeHandler_whenSyncProducerIsBlocked_thenStartsAtOnceAndCanWakeIt`.
+
 **Do not use in the handler what the generator's `finally` releases.** The two run concurrently, so
 after its first `await` the handler may find a connection or session from the generator's cleanup
 already closed. Release such a resource in one place only: the generator's `finally` or the handler.

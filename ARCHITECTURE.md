@@ -54,7 +54,7 @@ everything from them.
 | Group | Tasks | Purpose |
 |---|---|---|
 | race group (inner) | `_stream_response`, `_ping`, the exit listener, the disconnect listener, `data_sender_callable` | the first task to finish ends the stream |
-| outer group | the close handler, only after a disconnect | lets the handler run beside the race group's exit and the iterator close |
+| outer group | the close handler, only after a disconnect | lets the handler run beside the race group's exit and the iterator close ([why](#why-a-second-task-group)) |
 
 Below, "the task group" without a qualifier is the race group.
 
@@ -126,20 +126,8 @@ The stream is therefore cancelled before the handler takes its first step.
 | It starts at once | it does not wait for the race group to exit | the race cannot exit while a sync iterator blocks in its worker thread, and the handler may be what wakes it |
 | It does not delay the iterator close | the race group's exit and `_close_body_iterator` do not wait for it | closing a memory receive stream may be what releases a producer the handler waits for |
 
-The last two rows are why the handler is a task of its own group. The handler and the teardown of
-the stream must not wait for each other, in either direction:
-
-- **Handler after the teardown** deadlocks with a sync generator waiting on `queue.get()`. It
-  cannot be cancelled, so the race cannot exit before the handler has put an item
-  (`test_closeHandler_whenSyncProducerIsBlocked_thenStartsAtOnceAndCanWakeIt`).
-- **Teardown after the handler** deadlocks with a handler that waits for a producer blocked in
-  `send()` on a memory stream. The cancelled stream takes no items, so only the iterator close
-  releases that `send()`
-  (`test_closeHandler_whenItWaitsForProducerBlockedInSend_thenIteratorCloseReleasesIt`).
-
-Running both side by side removes the ordering, and with it this class of deadlock. A generator's
-`finally` and the handler may interleave at their awaits. `__call__` waits for both: the outer
-group exits only when the handler is done.
+The last two rows are why the handler is a task of its own group; see
+[Why a Second Task Group](#why-a-second-task-group).
 
 **The handler has its own deadline, not `cleanup_timeout`.** That parameter is released as the
 budget of the iterator close, where `0` means "do not wait for a slow `aclose()`". Shared, a `0`
@@ -153,6 +141,7 @@ skipped. Up to 3.8.0 the stream kept running during the handler and took such an
 the one handler pattern that stopped working, by design: keeping the stream alive for it would
 keep pulling from the generator and sending to a gone client. The handler does not need a stop
 signal either: the cancellation stops the generator.
+
 `tests/experimentation/test_close_handler_sentinel.py` shows the stall and the two remedies.
 
 A handler that raises fails the response: the outer group cancels the race, and the error leaves
@@ -162,6 +151,83 @@ the other. `collapse_excgroups()` is applied around the race group too, so that 
 nested.
 
 Asserted by `tests/test_client_close_handler.py`.
+
+#### Why a Second Task Group
+
+Work that must finish usually goes into the teardown after the race group, like the iterator
+close. The close handler cannot go there, and it cannot stay in the race either, because it needs
+two things at once (the last two rows of the table above):
+
+1. **It starts before the race group exits.** The exit may be blocked on a producer that only the
+   handler can wake.
+2. **The teardown does not wait for it.** The handler may be blocked on something only the
+   teardown can unblock.
+
+**Need 1 comes from user code, not from the library.** The library itself waits for nothing the
+handler does. But the handler is user code and the user's only notice that the client is gone,
+so it is the natural place to stop a producer: put a stop item into a `queue.Queue`, set a stop
+event. With a sync iterator, that item is what lets the race exit:
+
+- A sync iterable is wrapped in Starlette's `iterate_in_threadpool`, which pulls each item with
+  `anyio.to_thread.run_sync()`. Its `abandon_on_cancel` defaults to `False`: a cancelled task
+  still waits for its thread to return.
+- A thread blocked in `queue.get()` returns only once an item is put. Cancelling the race does
+  not end it, so the race exits only after the thread wakes.
+- If the handler puts that item, it must already be running. Started after the race, the handler
+  waits for the race, the race for the thread, and the thread for the handler.
+
+Up to 3.8.0 the handler also started at the disconnect, so this pattern worked; a later start
+would break it without a warning. Without a handler, such a sync iterator holds the response open
+after a disconnect until its next item arrives, in every version: the library cannot interrupt a
+thread, so the handler is the user's only way to wake it. An async generator has no such need. Cancellation reaches it at its next
+`await`, so the race exits without the handler's help, and the early start only saves latency.
+
+One task group offers three places for the handler. Each place breaks one of the two needs:
+
+| Where the handler runs | It starts | It breaks when | Result | Test (`test_closeHandler_…`) |
+|---|---|---|---|---|
+| task of the race, unshielded (up to 3.8.0) | at the disconnect | a sibling returns: `_ping` or the grace loop seeing `active == False`, a generator that ends, a failed send | handler cut short | `whenSlowerThanPingInterval_…`, `whenSlowerThanGraceLoopPoll_…` |
+| task of the race, shielded | at the disconnect | the handler waits for a producer blocked in `send()` on a memory stream. The race exit waits for the handler, the iterator close waits for the race exit, and only the iterator close releases the producer | deadlock until `close_handler_timeout`; the rest of the handler is skipped | `whenItWaitsForProducerBlockedInSend_…` |
+| in the teardown, before, after or beside the iterator close | after the race exits | a sync iterator blocks its worker thread on `queue.get()`, and the handler would put the item. anyio cannot cancel the thread, so the race never exits and the handler never starts | deadlock with **no** deadline: `close_handler_timeout` is never armed | `whenSyncProducerIsBlocked_…` |
+| **task of the outer group (4.0.0)** | at the disconnect | — | runs beside the race exit and the iterator close; the outer group's exit waits for both | all of `tests/test_client_close_handler.py` |
+
+The same three placements as wait-for graphs. An arrow `X → Y` reads "X cannot go on until Y is
+done"; a cycle is a deadlock:
+
+```mermaid
+flowchart LR
+    subgraph A["handler in the teardown: cycle"]
+        direction TB
+        A1["handler"] -- "starts after" --> A2["race group exit"]
+        A2 -- "waits for" --> A3["worker thread<br/>blocked in queue.get()"]
+        A3 -- "waits for the item<br/>the handler puts" --> A1
+    end
+    subgraph B["handler shielded in the race: cycle"]
+        direction TB
+        B1["iterator close"] -- "starts after" --> B2["race group exit"]
+        B2 -- "waits for" --> B3["handler"]
+        B3 -- "waits for" --> B4["producer<br/>blocked in send()"]
+        B4 -- "released only by" --> B1
+    end
+    subgraph C["handler in the outer group (4.0.0): no cycle"]
+        direction TB
+        C0["outer group exit"] -- "waits for" --> C1["handler"]
+        C0 -- "waits for" --> C2["iterator close"]
+        C2 -- "starts after" --> C3["race group exit"]
+    end
+```
+
+In the outer group nothing in the teardown waits for the handler, and the handler waits for
+nothing in the teardown. Only the outer group's exit waits for both, and nothing waits on that
+exit in turn. A generator's `finally` and the handler may interleave at their awaits.
+
+**No trick saves the single group.** A shielded task is still awaited by its group's exit (second
+row). Every task started in a group lives in that group's one cancel scope, so the race cannot
+be cancelled without also cancelling a handler that runs in it. The smallest scope that holds
+the race, outlives it and is not cancelled with it is an enclosing task group.
+
+**The structure has a cost.** The handler starts after the stream has been cancelled, so it must
+not hand items to the stream (see above).
 
 ### Send Paths
 
