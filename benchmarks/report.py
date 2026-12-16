@@ -7,7 +7,7 @@
 
     benchmarks/report.py compare                  # main against HEAD
     benchmarks/report.py compare v3.8.0 HEAD      # any two commits, tags or branches
-    benchmarks/report.py noise --repetitions 10   # HEAD against a copy of itself
+    benchmarks/report.py noise --repetitions 3    # HEAD against a copy of itself
     benchmarks/report.py log                      # releases missing from releases.md
 
 asv benchmarks commits, not the working tree: commit a change before measuring it.
@@ -292,7 +292,7 @@ def main():
     compare_parser.add_argument("base", nargs="?", default="main")
     compare_parser.add_argument("head", nargs="?", default="HEAD")
     noise_parser = commands.add_parser("noise", help="HEAD against a copy of itself")
-    noise_parser.add_argument("--repetitions", type=int, default=10)
+    noise_parser.add_argument("--repetitions", type=int, default=3)
     log_parser = commands.add_parser("log", help="releases missing from the log")
     log_parser.add_argument("--since", default=FIRST_RELEASE, help="first release")
     log_parser.add_argument("--output", type=Path, default=LOG, help="the log file")

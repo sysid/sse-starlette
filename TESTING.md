@@ -181,14 +181,14 @@ the benchmarks cannot run.
 | Job | Runs | Output |
 |---|---|---|
 | Timings against the base branch | On every pull request | The table above in the job summary |
-| Noise of the runner | When started by hand, and on pull requests that change `benchmarks/` or the workflow | Lowest and highest ratio per benchmark over 10 comparisons of a commit with itself |
+| Noise of the runner | When started by hand, and on pull requests that change `benchmarks/` or the workflow | Lowest and highest ratio per benchmark over 3 comparisons of a commit with itself; a run started by hand can ask for more |
 
 The noise job answers how large a ratio GitHub's runners report when nothing changed. Any
 future decision to let a timing fail a pull request has to start from that number.
 
-Its first run (2026-12-15, one runner) gave ratios from 0.95 to 1.03 and reported none of the
-50 comparisons as changed. One run is a sample, not a bound: repeat it before choosing a
-threshold.
+Its first run (2026-12-15, one runner, 10 repetitions) gave ratios from 0.95 to 1.03 and
+reported none of the 50 comparisons as changed. One run is a sample, not a bound: repeat it
+before choosing a threshold.
 
 ### Release log
 

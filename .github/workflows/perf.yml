@@ -84,5 +84,5 @@ jobs:
       - name: Compare HEAD with a copy of itself
         if: steps.needed.outputs.run == 'true'
         env:
-          REPETITIONS: ${{ inputs.repetitions || '10' }}
+          REPETITIONS: ${{ inputs.repetitions || '3' }}
         run: uv run --script benchmarks/report.py noise --repetitions "$REPETITIONS"
