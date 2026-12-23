@@ -20,6 +20,7 @@ Runnable examples demonstrating sse-starlette features.
 | [06_send_timeout.py](06_send_timeout.py) | Frozen client detection via `send_timeout` | uvicorn |
 | [07_cooperative_shutdown.py](07_cooperative_shutdown.py) | Graceful shutdown with farewell events (v3.3.0) | uvicorn |
 | [08_connection_limit.py](08_connection_limit.py) | Limit concurrent streams, reject over-limit clients with 503 | uvicorn |
+| [09_resume_report.py](09_resume_report.py) | Resume a saved report with `Last-Event-ID` after a disconnect | uvicorn |
 
 ## Running
 
