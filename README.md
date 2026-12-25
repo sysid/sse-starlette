@@ -281,7 +281,7 @@ cancellation on server shutdown.
 | `content` | `ContentStream` | Required | Async generator or iterable |
 | `ping` | `int` | 15 | Ping interval in seconds (`0` disables keep-alive pings) |
 | `sep` | `str` | `"\r\n"` | Line separator (`\r\n`, `\r`, `\n`) |
-| `send_timeout` | `float` | `None` | Send operation timeout in seconds; must be `> 0` (`None` = no limit) |
+| `send_timeout` | `float` | `None` | Timeout in seconds for each send of the headers, an event or a ping, including time spent in middleware; must be `> 0` (`None` = no limit) |
 | `headers` | `dict` | `None` | Additional HTTP headers |
 | `ping_message_factory` | `Callable` | `None` | Custom ping message creator |
 | `client_close_handler_callable` | `Callable` | `None` | Async callback awaited with the `http.disconnect` message as soon as it arrives. The stream is cancelled first and torn down beside the handler; neither waits for the other. The handler runs to completion: only `close_handler_timeout` cuts it short, not shutdown and not the server cancelling the request. See [Close handler](#close-handler) |

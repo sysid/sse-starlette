@@ -10,6 +10,7 @@ from starlette.background import BackgroundTask
 from starlette.testclient import TestClient
 
 from sse_starlette.event import ServerSentEvent
+from sse_starlette.sse import AppStatus
 from sse_starlette.sse import EventSourceResponse
 from sse_starlette.sse import SendTimeoutError
 from tests.anyio_compat import collapse_excgroups
@@ -169,7 +170,8 @@ class TestEventSourceResponse:
     @pytest.mark.anyio
     async def test_send_whenTimeoutOccurs_thenRaisesSendTimeoutError(self):
         # Arrange
-        # Send timeout is set to 0.5s, but `send` will take 1s. Expect SendTimeoutError.
+        # Send timeout is set to 0.5s, but sending an event takes 1s. The headers go
+        # out at once: a generator that never started has no cleanup to run.
         cleanup_executed = False
 
         async def event_publisher():
@@ -180,8 +182,9 @@ class TestEventSourceResponse:
                 nonlocal cleanup_executed
                 cleanup_executed = True
 
-        async def mock_send(*args, **kwargs):
-            await anyio.sleep(1.0)
+        async def mock_send(message):
+            if message["type"] == "http.response.body":
+                await anyio.sleep(1.0)
 
         async def mock_receive():
             await anyio.lowlevel.checkpoint()
@@ -835,6 +838,76 @@ class TestEventSourceResponse:
         assert sent[0]["type"] == "http.response.start"
         assert sent[1]["body"].startswith(b": ping")
         assert sent[2]["body"] == b"data: token\r\n\r\n"
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("ending", ["disconnect", "shutdown"])
+    async def test_ping_whenStreamEndsDuringStartSend_thenSendsNothing(
+        self, monkeypatch, ending
+    ):
+        """Headers that never go out must not be followed by any body message."""
+        ping_interval = 10
+        ticks = 0
+        factory_calls = 0
+        disconnected = anyio.Event()
+        sent = []
+        real_sleep = anyio.sleep
+
+        async def tick(interval):
+            nonlocal ticks
+            if interval != ping_interval:
+                await real_sleep(interval)
+                return
+            ticks += 1
+            # Two heartbeats have come due while the start send is pending.
+            if ticks == 3:
+                if ending == "disconnect":
+                    disconnected.set()
+                else:
+                    AppStatus.should_exit = True
+                await anyio.sleep_forever()
+            await anyio.lowlevel.checkpoint()
+
+        def ping_message():
+            nonlocal factory_calls
+            factory_calls += 1
+            return ServerSentEvent(comment="ping")
+
+        async def receive():
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                await anyio.sleep_forever()
+            sent.append(message)
+
+        monkeypatch.setattr("sse_starlette.sse.anyio.sleep", tick)
+        response = EventSourceResponse(
+            iter(()), ping=ping_interval, ping_message_factory=ping_message
+        )
+        with anyio.fail_after(5):
+            await response({"type": "http", "method": "GET"}, receive, send)
+
+        assert ticks == 3
+        assert sent == []
+        assert factory_calls == 0
+
+    @pytest.mark.anyio
+    async def test_startSend_whenPeerStalls_thenRaisesSendTimeoutError(self):
+        """No heartbeat goes out before the headers, so none can time out for them."""
+
+        async def stalled_send(_message):
+            await anyio.sleep_forever()
+
+        response = EventSourceResponse(iter(()), send_timeout=0.05)
+
+        with anyio.fail_after(5):
+            with pytest.raises(SendTimeoutError):
+                await response(
+                    {"type": "http", "method": "GET"},
+                    anyio.sleep_forever,
+                    stalled_send,
+                )
 
     @pytest.mark.anyio
     async def test_ping_whenTimerTicks_thenSendsOneMessagePerTick(self, monkeypatch):

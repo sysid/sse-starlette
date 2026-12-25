@@ -38,7 +38,7 @@ everything from them.
 | Attribute | Set by | Read by |
 |---|---|---|
 | `active` | `True` at init; `False` from `_stream_response` once its closing send has returned, or from `_listen_for_disconnect` on `http.disconnect` | loops of `_ping`, `_listen_for_disconnect` and the grace period; `_ping`'s check under the lock |
-| `_response_started` | `_stream_response`, after the start send | closing frame owed? |
+| `_response_started` | `_stream_response`, after the start send | `_ping`: may a heartbeat go out yet? closing frame owed? |
 | `_response_complete` | `_stream_response` after its closing send; the owed closing send in `__call__` | closing frame owed? |
 | `_disconnect_message` | `_listen_for_disconnect` on `http.disconnect` | close handler to run? closing frame owed? |
 | `_send_interrupted` | `_send_with_timeout` on timeout or any `BaseException`; the closing send in `_stream_response` on any `BaseException` | closing frame owed? |
@@ -233,12 +233,15 @@ not hand items to the stream (see above).
 
 | Send | Sent from | `send_timeout` | `_send_lock` | Interruption sets `_send_interrupted` |
 |---|---|---|---|---|
-| `http.response.start` | `_stream_response` | no | no | no |
+| `http.response.start` | `_stream_response` | yes | no | yes |
 | data chunk | `_stream_response` | yes | no | yes |
 | ping | `_ping` | yes | yes; skipped when `active` is `False` | yes |
 | closing frame | `_stream_response` | no | yes | yes |
 | owed closing frame | `__call__`, after both groups | yes | no (all tasks done) | yes |
 | HEAD start + empty body | `__call__` | yes | no | yes |
+
+`_ping` skips its tick until the start send has returned (`_response_started`). Middleware may await
+before it forwards the headers, and a ping sent meanwhile would reach the server ahead of them.
 
 `_ping` re-checks `active` under the lock, and `_stream_response` sets it to `False` under the same
 lock once its closing send returns, so no ping can follow the closing frame. `active` changes only
@@ -365,8 +368,8 @@ application. That `CancelledError` then skips the background task.
 ### 3. Run the Background Task
 
 The background task runs only when no exception or outside cancellation left the task group. A
-data or ping send timeout, a generator or encoding error, a close handler error, and an outside
-cancellation all skip it.
+send timeout (headers, data or ping), a generator or encoding error, a close handler error, and an
+outside cancellation all skip it.
 
 ---
 
@@ -533,8 +536,8 @@ told that shutdown has begun.
 ## Flow 5: Send Timeout
 
 Both writing tasks share `_send_with_timeout()`, which applies `send_timeout`. There are therefore
-**two** origins. Both set `_send_interrupted` and raise `SendTimeoutError`, and both end with
-`SendTimeoutError` leaving `__call__`. Neither sends a closing frame or runs the background task.
+**three** origins. All set `_send_interrupted` and raise `SendTimeoutError`, and all end with
+`SendTimeoutError` leaving `__call__`. None sends a closing frame or runs the background task.
 
 ### 5a: Data Send Times Out
 
@@ -581,6 +584,14 @@ sequenceDiagram
 ```
 
 Asserted by `test_ping_whenSendTimesOut_thenTearsDownResponseAndRunsCleanup`.
+
+### 5c: Headers Send Times Out
+
+`_ping` sends nothing before the headers are out, so no heartbeat can time out for a start send that
+stalls: it needs the timeout itself. The generator has not started, so its `finally` does not run.
+Middleware that holds the headers back for longer than `send_timeout` ends the response this way too.
+
+Asserted by `test_startSend_whenPeerStalls_thenRaisesSendTimeoutError`.
 
 ---
 
@@ -713,6 +724,7 @@ that is draining.
 | Shutdown, grace expires | exit listener, after the grace period | `CancelledError` | owed frame¹ | yes | — |
 | Client disconnect during grace | `_listen_for_disconnect` | `CancelledError` | no | yes | — |
 | Data send times out | `_stream_response` raises | `GeneratorExit` from `aclose()` | no | no | `SendTimeoutError` |
+| Headers send times out | `_stream_response` raises | nothing, it never started | no | no | `SendTimeoutError` |
 | Heartbeat send times out | `_ping` raises | `CancelledError` | no | no | `SendTimeoutError` |
 | Generator, encoding or producer error | the raising task | see Flow 6 | no | no | the error |
 | Cancellation from outside | — | `CancelledError` | no | no | `CancelledError` |
