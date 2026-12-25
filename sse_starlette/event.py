@@ -30,8 +30,7 @@ class ServerSentEvent:
 
     def _split_lines(self, text: str) -> list[str]:
         # Most text has no line break, and the regex is slow: skip it then.
-        # Only for an exact str, because the regex split returns plain str.
-        if type(text) is str and "\n" not in text and "\r" not in text:
+        if "\n" not in text and "\r" not in text:
             return [text]
         return self._LINE_SEP_EXPR.split(text)
 
