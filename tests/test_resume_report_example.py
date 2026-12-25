@@ -25,7 +25,9 @@ def app(example):
     return example.app
 
 
-async def test_report_afterDisconnect_thenReplayOnlyUnseenEvents(example, httpx_client):
+async def test_report_whenReconnectingAfterDisconnect_thenReplayOnlyUnseenEvents(
+    example, httpx_client
+):
     # Disconnect as soon as the first event arrives, before the worker finishes.
     disconnected = anyio.Event()
     received = []
@@ -58,12 +60,15 @@ async def test_report_afterDisconnect_thenReplayOnlyUnseenEvents(example, httpx_
     assert stopped.status_code == 204
 
 
-async def test_report_checksAccessBeforeCursor(example, httpx_client):
-    path = "/reports/42"
-    for cursor in ("41:1", "42:2"):
-        response = await httpx_client.get(path, headers={"Last-Event-ID": cursor})
-        assert response.status_code == 409  # Wrong report or not finished yet.
+@pytest.mark.parametrize("cursor", ["41:1", "42:2"])
+async def test_report_whenCursorUnknownOrAhead_thenRejectedWith409(
+    httpx_client, cursor
+):
+    response = await httpx_client.get("/reports/42", headers={"Last-Event-ID": cursor})
+    assert response.status_code == 409
 
+
+async def test_report_whenOwnerChangesMidStream_thenStreamEndsWithoutResult(example):
     example.finish_demo()
     request = Request({"type": "http", "path_params": {"report_id": 42}, "headers": []})
     response = await example.stream_report(request, "alice", example.read_report)
@@ -72,7 +77,16 @@ async def test_report_checksAccessBeforeCursor(example, httpx_client):
     with closing(sqlite3.connect(example.DATABASE)) as db, db:
         db.execute("UPDATE reports SET owner='bob' WHERE id=42")
     assert await anext(events, None) is None
-    for cursor in ("", "42:1", "42:2"):
-        response = await httpx_client.get(path, headers={"Last-Event-ID": cursor})
-        assert response.status_code == 404
-        assert not response.content
+
+
+@pytest.mark.parametrize("cursor", ["", "41:1", "42:1", "42:2"])
+async def test_report_whenOwnedBySomeoneElse_thenRejectedWith404ForAnyCursor(
+    example, httpx_client, cursor
+):
+    example.finish_demo()
+    with closing(sqlite3.connect(example.DATABASE)) as db, db:
+        db.execute("UPDATE reports SET owner='bob' WHERE id=42")
+
+    response = await httpx_client.get("/reports/42", headers={"Last-Event-ID": cursor})
+    assert response.status_code == 404
+    assert not response.content

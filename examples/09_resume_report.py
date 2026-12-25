@@ -17,7 +17,11 @@ from another terminal in the same directory. You can restart the server too.
 EventSource sends the last ID on reconnect. A new page starts without it
 and gets both milestones. Close the EventSource on "complete". If it
 reconnects anyway, a 204 tells it to stop. For an unknown cursor, this
-app returns 409 so the client can open a fresh stream.
+app returns 409. A fetch client can read that status and open a fresh
+stream. EventSource only reports an error and stops. Don't reopen on
+every error, as that would also retry a 204 or 404.
+
+To start over, stop the server and delete sse-report-demo.sqlite3.
 """
 
 import argparse
