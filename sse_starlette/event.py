@@ -1,4 +1,3 @@
-import io
 import re
 import json
 from typing import Optional, Any, Union
@@ -29,28 +28,37 @@ class ServerSentEvent:
         self.comment = comment
         self._sep = sep if sep is not None else self.DEFAULT_SEPARATOR
 
+    def _split_lines(self, text: str) -> list[str]:
+        # Most text has no line break, and the regex is slow: skip it then.
+        # Only for an exact str, because the regex split returns plain str.
+        if type(text) is str and "\n" not in text and "\r" not in text:
+            return [text]
+        return self._LINE_SEP_EXPR.split(text)
+
     def encode(self) -> bytes:
-        buffer = io.StringIO()
+        buffer = ""
         if self.comment is not None:
-            for chunk in self._LINE_SEP_EXPR.split(str(self.comment)):
-                buffer.write(f": {chunk}{self._sep}")
+            line_sep = f"{self._sep}: "
+            buffer += (
+                ": " + line_sep.join(self._split_lines(str(self.comment))) + self._sep
+            )
 
         if self.id is not None:
             if "\0" in self.id:
                 raise ValueError("event id must not contain NUL")
             # Clean newlines in the event id
-            buffer.write("id: " + self._LINE_SEP_EXPR.sub("", self.id) + self._sep)
+            buffer += "id: " + self._LINE_SEP_EXPR.sub("", self.id) + self._sep
 
         if self.event is not None:
             # Clean newlines in the event name
-            buffer.write(
-                "event: " + self._LINE_SEP_EXPR.sub("", self.event) + self._sep
-            )
+            buffer += "event: " + self._LINE_SEP_EXPR.sub("", self.event) + self._sep
 
         if self.data is not None:
             # Break multi-line data into multiple data: lines
-            for chunk in self._LINE_SEP_EXPR.split(str(self.data)):
-                buffer.write(f"data: {chunk}{self._sep}")
+            line_sep = f"{self._sep}data: "
+            buffer += (
+                "data: " + line_sep.join(self._split_lines(str(self.data))) + self._sep
+            )
 
         if self.retry is not None:
             # bool is an int subclass but would encode as "True"/"False".
@@ -58,10 +66,10 @@ class ServerSentEvent:
                 raise TypeError("retry argument must be int")
             if self.retry < 0:
                 raise ValueError("retry argument must be >= 0")
-            buffer.write(f"retry: {self.retry}{self._sep}")
+            buffer += f"retry: {self.retry}{self._sep}"
 
-        buffer.write(self._sep)
-        return buffer.getvalue().encode("utf-8")
+        buffer += self._sep
+        return buffer.encode("utf-8")
 
 
 class JSONServerSentEvent(ServerSentEvent):
