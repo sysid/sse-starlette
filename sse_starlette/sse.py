@@ -56,7 +56,7 @@ from typing import (
 
 import anyio
 from starlette.background import BackgroundTask
-from starlette.concurrency import iterate_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send, Message
@@ -245,6 +245,23 @@ AsyncContentStream = AsyncIterable[Content]
 ContentStream = Union[AsyncContentStream, SyncContentStream]
 
 
+class _SyncContentAdapter:
+    """Keep the iterator that Starlette's thread-pool adapter consumes."""
+
+    def __init__(self, content: SyncContentStream) -> None:
+        self._content = content
+        self._iterator: Optional[Iterator[Content]] = None
+
+    def __iter__(self) -> Iterator[Content]:
+        self._iterator = iter(self._content)
+        return self._iterator
+
+    async def close_iterator(self) -> None:
+        close = getattr(self._iterator, "close", None)
+        if close is not None:
+            await run_in_threadpool(close)
+
+
 class EventSourceResponse(Response):
     """Streaming response implementing the SSE (Server-Sent Events) specification.
 
@@ -322,11 +339,13 @@ class EventSourceResponse(Response):
             raise ValueError(f"sep must be one of: \\r\\n, \\r, \\n, got: {sep}")
         self.sep = sep or self.DEFAULT_SEPARATOR
 
-        # If content is sync, wrap it for async iteration
+        # If content is sync, wrap it for async iteration.
+        self._sync_content: Optional[_SyncContentAdapter] = None
         if isinstance(content, AsyncIterable):
             self.body_iterator = content
         else:
-            self.body_iterator = iterate_in_threadpool(content)
+            self._sync_content = _SyncContentAdapter(content)
+            self.body_iterator = iterate_in_threadpool(self._sync_content)
 
         self.status_code = status_code
         self.media_type = self.media_type if media_type is None else media_type
@@ -466,6 +485,10 @@ class EventSourceResponse(Response):
         with anyio.move_on_after(self._cleanup_timeout, shield=True) as cleanup_scope:
             try:
                 await aclose()
+                # Closing Starlette's async adapter does not close the sync
+                # iterator it was consuming.
+                if self._sync_content is not None:
+                    await self._sync_content.close_iterator()
             except Exception:
                 logger.exception("Error closing body iterator")
         # cancel_called, not cancelled_caught: a generator that swallows the

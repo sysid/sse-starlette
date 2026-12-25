@@ -425,6 +425,48 @@ class TestEventSourceResponse:
             receive_channel.close()
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("wrap_iterable", [False, True])
+    async def test_stream_whenSyncWriteFails_thenClosesProducer(self, wrap_iterable):
+        cleanup = []
+
+        def event_publisher():
+            try:
+                yield {"data": "first"}
+            finally:
+                cleanup.append("closed")
+
+        class EventFeed:
+            publisher = None
+
+            def __iter__(self):
+                self.publisher = event_publisher()
+                return self.publisher
+
+        feed = EventFeed()
+        content = feed if wrap_iterable else iter(feed)
+        response = EventSourceResponse(content, ping=0)
+        write_error = OSError("application write failed")
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                raise write_error
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        try:
+            with anyio.fail_after(1), pytest.raises(OSError) as exc:
+                await response(
+                    {"type": "http", "method": "GET", "headers": []}, receive, send
+                )
+
+            assert exc.value is write_error
+            assert cleanup == ["closed"]
+        finally:
+            if feed.publisher is not None:
+                feed.publisher.close()
+
+    @pytest.mark.anyio
     @pytest.mark.parametrize("failure", ["send", "encoding"])
     async def test_stream_whenIterableReturnsSeparateIterator_thenClosesThatIterator(
         self, failure
