@@ -74,6 +74,12 @@ check-github-token:  ## Check if GITHUB_TOKEN is set
 	fi
 	@echo "GITHUB_TOKEN is set"
 
+.PHONY: pypi-version
+pypi-version:  ## show the latest release on PyPI next to the local version
+	@json="$$(curl -fsS --max-time 15 https://pypi.org/pypi/$(PACKAGE_NAME)/json)" && \
+	printf '%s' "$$json" | jq -r '"PyPI:  \(.info.version)  (uploaded \(.urls[0].upload_time_iso_8601))"' && \
+	echo "local: $(VERSION)"
+
 ################################################################################
 # Testing \
 TESTING:  ## ############################################################
