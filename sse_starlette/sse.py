@@ -259,8 +259,9 @@ class EventSourceResponse(Response):
         sep: Line separator for SSE messages ("\\r\\n", "\\r", or "\\n").
         ping_message_factory: Callable returning custom ping ServerSentEvent.
         data_sender_callable: Async callable for push-based data sending.
-        send_timeout: Timeout in seconds for individual data or heartbeat sends.
-            Must be > 0; ``None`` means no limit.
+        send_timeout: Timeout in seconds for each send of the response headers, an
+            event or a heartbeat. Middleware that delays the headers counts against
+            it. Must be > 0; ``None`` means no limit.
         client_close_handler_callable: Async callback awaited with the
             ``http.disconnect`` message as soon as it arrives. The stream is
             cancelled first, so nothing more is pulled or sent, and the handler runs
@@ -478,12 +479,15 @@ class EventSourceResponse(Response):
 
     async def _stream_response(self, send: Send) -> None:
         """Send out SSE data to the client as it becomes available in the iterator."""
-        await send(
+        # _ping sends nothing before the headers are out, so no heartbeat can time out
+        # on a peer that stalls here: this send needs the timeout itself.
+        await self._send_with_timeout(
+            send,
             {
                 "type": "http.response.start",
                 "status": self.status_code,
                 "headers": self.raw_headers,
-            }
+            },
         )
         self._response_started = True
 
