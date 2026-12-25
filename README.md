@@ -261,7 +261,8 @@ async def graceful_stream(request):
 timeout (e.g. uvicorn's `--timeout-graceful-shutdown`), otherwise the process is killed before the
 grace period expires.
 
-After the stream ends, the response also awaits the body iterator's `aclose()`, for up to
+After the stream ends, the response also awaits the body iterator's `aclose()` (or calls a
+synchronous iterator's `close()` in the thread pool if it provides one), for up to
 `cleanup_timeout`. A finished async generator or a memory stream closes at once, but a class-based
 iterable whose `aclose()` does network I/O can take that long. Open responses close concurrently,
 so budget `shutdown_grace_period + cleanup_timeout` within the server's graceful shutdown timeout,
