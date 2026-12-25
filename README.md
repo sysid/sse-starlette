@@ -417,33 +417,11 @@ function createEventSource(url) {
 The `examples/` directory contains production-ready patterns:
 
 - **`01_basic_sse.py`**: Fundamental SSE concepts
-- **`02_message_broadcasting.py`**: Multi-client message distribution  
+- **`02_broadcasting.py`**: Multi-client message distribution
 - **`03_database_streaming.py`**: Thread-safe database integration
 - **`04_advanced_features.py`**: Custom protocols and error handling
 
-### Demonstrations Directory  
-
-The `examples/demonstrations/` directory provides educational scenarios:
-
-**Basic Patterns** (`basic_patterns/`):
-- Client disconnect detection and cleanup
-- Graceful server shutdown behavior
-
-**Production Scenarios** (`production_scenarios/`):
-- Load testing with concurrent clients
-- Network interruption handling
-
-**Advanced Patterns** (`advanced_patterns/`):
-- Memory channels vs generators
-- Error recovery and circuit breakers
-- Custom protocol development
-
-Run any demonstration:
-```bash
-python examples/demonstrations/basic_patterns/client_disconnect.py
-python examples/demonstrations/production_scenarios/load_simulations.py
-python examples/demonstrations/advanced_patterns/error_recovery.py
-```
+See [`examples/README.md`](examples/README.md) for the full list and how to run them.
 
 ## Troubleshooting
 
@@ -503,7 +481,7 @@ timeout server 60s
 
 ## Contributing
 
-See examples and demonstrations for implementation patterns. Run tests with:
+See [`examples/`](examples/README.md) for implementation patterns. Run tests with:
 
 ```bash
 make test-unit              # Unit tests only (default dev install)
