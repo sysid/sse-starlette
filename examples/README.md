@@ -30,6 +30,14 @@ Each example declares its dependencies inline ([PEP 723](https://peps.python.org
 uv run examples/01_basic_sse.py
 ```
 
+This installs `sse-starlette` from PyPI. To run an example against your checkout instead:
+
+```
+uv run --extra examples python examples/01_basic_sse.py
+```
+
+Example 03 also needs `--extra examples-db`.
+
 Or install dependencies manually and run with Python directly:
 
 ```
