@@ -502,6 +502,10 @@ the test fails. Update the budget in the same commit and explain the cost in the
 change with `main` (`make perf-compare`). What each release cost is recorded in
 [benchmarks/releases.md](benchmarks/releases.md).
 
+## Security
+
+Please report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
+
 <!-- Badges -->
 [pypi-image]: https://img.shields.io/pypi/v/sse-starlette.svg
 [pypi-url]: https://pypi.org/project/sse-starlette/
