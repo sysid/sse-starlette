@@ -38,6 +38,7 @@ import asyncio
 import logging
 import signal
 import threading
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import (
@@ -78,6 +79,9 @@ class _ShutdownState:
 
     events: Set[anyio.Event] = field(default_factory=set)
     watcher_started: bool = False
+    _watcher_tasks: weakref.WeakKeyDictionary[
+        asyncio.AbstractEventLoop, weakref.ref[asyncio.Task[None]]
+    ] = field(default_factory=weakref.WeakKeyDictionary)
 
 
 # Each thread gets its own shutdown state (one event loop per thread typically)
@@ -120,13 +124,26 @@ async def _shutdown_watcher() -> None:
     """
     Poll for shutdown and broadcast to all events in this context.
 
-    One watcher runs per thread (event loop). Checks two shutdown sources:
+    One watcher runs per event loop in each thread. Checks two shutdown sources:
     1. AppStatus.should_exit - set when our monkey-patch works
     2. uvicorn Server.should_exit - via signal handler introspection (Issue #132 fix)
 
     When either becomes True, signals all registered events.
     """
     state = _get_shutdown_state()
+    try:
+        _loop = asyncio.get_running_loop()
+        _task = asyncio.current_task(_loop)
+        owner_loop_ref: Optional[weakref.ref[asyncio.AbstractEventLoop]] = weakref.ref(
+            _loop
+        )
+        owner_task_ref: Optional[weakref.ref[asyncio.Task[Any]]] = (
+            weakref.ref(_task) if _task is not None else None
+        )
+        del _loop, _task
+    except RuntimeError:  # pragma: no cover
+        owner_loop_ref = None
+        owner_task_ref = None
 
     try:
         while True:
@@ -150,23 +167,38 @@ async def _shutdown_watcher() -> None:
 
         # Shutdown detected - broadcast to all waiting events
         for event in list(state.events):
-            event.set()
+            try:
+                event.set()
+            except RuntimeError:
+                # Discard stale events bound to a closed event loop so live loops still wake.
+                state.events.discard(event)
     finally:
         # Allow watcher to be restarted if loop is reused
-        state.watcher_started = False
+        owner_loop = owner_loop_ref() if owner_loop_ref is not None else None
+        owner_task = owner_task_ref() if owner_task_ref is not None else None
+        if owner_loop is not None:
+            task_ref = state._watcher_tasks.get(owner_loop)
+            if task_ref is not None and task_ref() is owner_task:
+                state._watcher_tasks.pop(owner_loop, None)
+        state.watcher_started = any(
+            not lp.is_closed() and (task := ref()) is not None and not task.done()
+            for lp, ref in list(state._watcher_tasks.items())
+        )
 
 
 def _ensure_watcher_started_on_this_loop() -> None:
     """Ensure the shutdown watcher is running for this thread (event loop)."""
     state = _get_shutdown_state()
-    if not state.watcher_started:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # No running loop - shouldn't happen in normal use
+        return
+    task_ref = state._watcher_tasks.get(loop)
+    watcher_task = task_ref() if task_ref is not None else None
+    if not state.watcher_started or watcher_task is None or watcher_task.done():
         state.watcher_started = True
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(_shutdown_watcher())
-        except RuntimeError:
-            # No running loop - shouldn't happen in normal use
-            state.watcher_started = False
+        state._watcher_tasks[loop] = weakref.ref(loop.create_task(_shutdown_watcher()))
 
 
 def _wrap_websocket_denial_send(send: Send) -> Send:

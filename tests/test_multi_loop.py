@@ -9,14 +9,18 @@ Setup/teardown handled by conftest.reset_shutdown_state fixture.
 """
 
 import asyncio
+import gc
 import threading
+import weakref
 from typing import List
 
+import anyio
 import pytest
 
 from sse_starlette.sse import (
     AppStatus,
     EventSourceResponse,
+    _ensure_watcher_started_on_this_loop,
     _get_shutdown_state,
 )
 
@@ -272,3 +276,170 @@ class TestUvicornIntrospection:
                 pytest.fail(
                     "Task did not wake up after manual AppStatus.should_exit = True"
                 )
+
+
+class TestSequentialLoopsSameThread:
+    """Regression tests for sequential and alternating event loops on one thread."""
+
+    def test_shutdownWatcher_whenEarlierLoopClosedOnSameThread_thenNewLoopStartsWatcher(
+        self,
+    ):
+        """Closing a loop without cancelling its background watcher must not break shutdown on later loops."""
+        scope = {"type": "http", "method": "GET", "headers": []}
+
+        async def noop_send(_message):
+            pass
+
+        async def never_receive():
+            await anyio.sleep_forever()
+
+        async def one_event():
+            yield {"data": "hi"}
+
+        async def endless():
+            yield {"data": "first"}
+            await anyio.sleep_forever()
+
+        loop1 = asyncio.new_event_loop()
+        loop1_ref = weakref.ref(loop1)
+        try:
+            loop1.run_until_complete(
+                EventSourceResponse(one_event(), ping=0)(
+                    scope, never_receive, noop_send
+                )
+            )
+        finally:
+            loop1.close()
+
+        loop2 = asyncio.new_event_loop()
+        try:
+
+            async def run_on_loop2():
+                async def trigger_exit():
+                    await anyio.sleep(0.05)
+                    AppStatus.should_exit = True
+
+                with anyio.fail_after(1.5):
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(trigger_exit)
+                        await EventSourceResponse(endless(), ping=0)(
+                            scope, never_receive, noop_send
+                        )
+
+            loop2.run_until_complete(run_on_loop2())
+        finally:
+            pending = asyncio.all_tasks(loop2)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop2.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            loop2.close()
+
+        del loop1
+        gc.collect()
+        assert loop1_ref() is None, "closed event loop must not be retained by state"
+
+    def test_shutdownWatcher_whenEarlierLoopStoppedWithPendingWaiter_thenNewLoopStillWakes(
+        self,
+    ):
+        """A stale event from a closed loop must be discarded instead of aborting broadcast."""
+        loop1 = asyncio.new_event_loop()
+        try:
+
+            async def wait_and_stop():
+                asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+                await asyncio.sleep(0.05)
+                loop1.stop()
+
+            loop1.create_task(wait_and_stop())
+            loop1.run_forever()
+        finally:
+            loop1.close()
+
+        loop2 = asyncio.new_event_loop()
+        try:
+
+            async def run_on_loop2():
+                async def trigger_exit():
+                    await anyio.sleep(0.05)
+                    AppStatus.should_exit = True
+
+                with anyio.fail_after(1.5):
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(trigger_exit)
+                        await EventSourceResponse._listen_for_exit_signal()
+
+            loop2.run_until_complete(run_on_loop2())
+            assert _get_shutdown_state().events == set()
+        finally:
+            pending = asyncio.all_tasks(loop2)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop2.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            loop2.close()
+
+    def test_shutdownWatcher_whenAlternatingOpenLoopsOnSameThread_thenOneWatcherPerLoop(
+        self,
+    ):
+        """Alternating open loops on one thread each keep a single watcher without leaking duplicates."""
+        import sse_starlette.sse as sse_module
+
+        started_loops: list[asyncio.AbstractEventLoop] = []
+        original_watcher = sse_module._shutdown_watcher
+
+        async def tracking_watcher():
+            started_loops.append(asyncio.get_running_loop())
+            await original_watcher()
+
+        sse_module._shutdown_watcher = tracking_watcher
+        loop1 = asyncio.new_event_loop()
+        loop2 = asyncio.new_event_loop()
+        try:
+
+            async def ensure():
+                _ensure_watcher_started_on_this_loop()
+                await asyncio.sleep(0)
+
+            loop1.run_until_complete(ensure())
+            loop2.run_until_complete(ensure())
+            # Returning to loop1 while loop1's watcher is still pending must not start a duplicate.
+            loop1.run_until_complete(ensure())
+
+            assert started_loops == [loop1, loop2]
+
+            # Cancelling loop2's watcher must leave loop1's watcher active and watcher_started True.
+            for task in asyncio.all_tasks(loop2):
+                task.cancel()
+            loop2.run_until_complete(
+                asyncio.gather(*asyncio.all_tasks(loop2), return_exceptions=True)
+            )
+            assert _get_shutdown_state().watcher_started is True
+
+            # Returning to loop1 after loop2 exited still reuses loop1's existing watcher.
+            loop1.run_until_complete(ensure())
+            assert started_loops == [loop1, loop2]
+
+            # Cancelling loop1's watcher clears watcher_started once no loop has a live watcher.
+            for task in asyncio.all_tasks(loop1):
+                task.cancel()
+            loop1.run_until_complete(
+                asyncio.gather(*asyncio.all_tasks(loop1), return_exceptions=True)
+            )
+            assert _get_shutdown_state().watcher_started is False
+        finally:
+            sse_module._shutdown_watcher = original_watcher
+            for loop in (loop1, loop2):
+                if not loop.is_closed():
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(
+                            asyncio.gather(*pending, return_exceptions=True)
+                        )
+                    loop.close()
