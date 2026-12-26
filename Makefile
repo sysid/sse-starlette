@@ -29,50 +29,50 @@ build: clean format  ## format and build
 	@echo "building"
 	uv build
 
-.PHONY: publish
-publish:  ## (fallback) manual PyPI upload via twine; prefer `make release` (OIDC via GH Actions)
-	@echo "WARNING: prefer `make release` — it tags & pushes, GH Actions publishes via PyPI Trusted Publishing."
-	@echo "upload to Pypi"
-	uv run twine upload --verbose dist/*
-
 .PHONY: bump-major
-bump-major:  check-github-token  ## bump-major, tag and push
-	bump-my-version bump --commit --tag major
-	git push
-	git push --tags
-	@$(MAKE) create-release
+bump-major:  ## open a release PR for the next major version
+	@$(MAKE) release-pr PART=major
 
 .PHONY: bump-minor
-bump-minor:  check-github-token  ## bump-minor, tag and push
-	bump-my-version bump --commit --tag minor
-	git push
-	git push --tags
-	@$(MAKE) create-release
+bump-minor:  ## open a release PR for the next minor version
+	@$(MAKE) release-pr PART=minor
 
 .PHONY: bump-patch
-bump-patch:  check-github-token  ## bump-patch, tag and push
-	bump-my-version bump --commit --tag patch
-	git push
-	git push --tags
-	@$(MAKE) create-release
+bump-patch:  ## open a release PR for the next patch version
+	@$(MAKE) release-pr PART=patch
 
-.PHONY: create-release
-create-release: check-github-token  ## create a release on GitHub via the gh cli
-	@if ! command -v gh &>/dev/null; then \
-		echo "You do not have the GitHub CLI (gh) installed. Please create the release manually."; \
-		exit 1; \
-	else \
-		echo "Creating GitHub release for v$(VERSION)"; \
-		gh release create "v$(VERSION)" --generate-notes; \
-	fi
+.PHONY: release-pr
+release-pr:
+	@test -n "$(PART)" || { echo "use make bump-major, bump-minor or bump-patch"; exit 1; }
+	@git diff --quiet HEAD || { echo "commit or stash your changes first"; exit 1; }
+	git switch main && git pull --ff-only
+	git switch -c "release/v$$(bump-my-version show --increment $(PART) new_version)"
+	bump-my-version bump --commit --no-tag $(PART)
+	git push -u origin HEAD
+	gh pr create --base main --fill
 
-.PHONY: check-github-token
-check-github-token:  ## Check if GITHUB_TOKEN is set
-	@if [ -z "$$GITHUB_TOKEN" ]; then \
-		echo "GITHUB_TOKEN is not set. Please export your GitHub token before running this command."; \
-		exit 1; \
-	fi
-	@echo "GITHUB_TOKEN is set"
+.PHONY: release
+# Tag the merge commit of the release PR, not HEAD: another PR may have been merged after the
+# bump, and its changes belong in the next release.
+# Tag only after a green build: the tag publishes, release.yml runs no tests, and PyPI does not
+# accept the same file twice.
+release:  ## after the merge: tag the release PR's merge commit, GH Actions publishes
+	git switch main && git pull --ff-only
+	@v="v$$(cat VERSION)"; \
+	sha="$$(gh pr view "release/$$v" --json mergeCommit --jq '.mergeCommit.oid // empty')"; \
+	test -n "$$sha" || { echo "release/$$v is not merged"; exit 1; }; \
+	conclusion="$$(gh run list --workflow build.yml --commit "$$sha" --event push --limit 1 \
+		--json conclusion --jq '.[].conclusion')"; \
+	test "$$conclusion" = success || { \
+		echo "build on $$sha is not green: $${conclusion:-pending}"; exit 1; }; \
+	gh release create "$$v" --target "$$sha" --generate-notes
+
+# Disabled: a manual upload skips the green build check in `make release`. Kept as a fallback in
+# case Trusted Publishing is not available.
+# .PHONY: publish
+# publish:  ## (fallback) manual PyPI upload via twine
+# 	@echo "upload to Pypi"
+# 	uv run twine upload --verbose dist/*
 
 .PHONY: pypi-version
 pypi-version:  ## show the latest release on PyPI next to the local version
