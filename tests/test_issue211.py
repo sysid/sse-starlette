@@ -1,8 +1,8 @@
 """
 Regression test for Issue #211: AppStatus.should_exit latches process-wide.
 
-Problem: Since 3.1.1, _shutdown_watcher copies the captured uvicorn server's
-should_exit into the process-global AppStatus.should_exit and never clears it.
+Problem: Since 3.1.1, the shutdown watcher copied the captured uvicorn server's
+should_exit into the process-global AppStatus.should_exit and never cleared it.
 Once any uvicorn server in the process has stopped, every later
 EventSourceResponse returns from _listen_for_exit_signal immediately and is
 cancelled before its first event. The client sees a truncated chunked body.
