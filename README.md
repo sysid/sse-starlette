@@ -123,7 +123,9 @@ JSONServerSentEvent({"orders": [order]})  # data: {"orders":[{"createdAt":"2026-
 - Models are encoded with `model_dump(mode="json", by_alias=True)`. For other options, pass your own
   JSON: `ServerSentEvent(order.model_dump_json(by_alias=True, exclude_none=True))`.
 - Outside a model, types that `json` does not support, such as `date` or `UUID`, still raise
-  `TypeError`. Infinite and NaN floats raise `ValueError`, also inside a model.
+  `TypeError`.
+- Infinite and NaN floats raise `ValueError`, also in the `float` fields of a model. In model fields
+  without a precise type, such as `Any` or `dict`, Pydantic turns them into `null` without an error.
 - Pydantic v1 models are not supported and raise `TypeError`.
 
 ## Advanced Usage
@@ -142,10 +144,9 @@ class Item(BaseModel):
     name: str
     price: float
 
-# Optional: documents the events. "model" adds Item to the schemas, "itemSchema" describes one event.
+# Optional: documents the events. "itemSchema" describes one event.
 item_events = {
     200: {
-        "model": Item,
         "content": {
             "text/event-stream": {
                 "itemSchema": {
@@ -155,7 +156,7 @@ item_events = {
                         "data": {
                             "type": "string",
                             "contentMediaType": "application/json",
-                            "contentSchema": {"$ref": "#/components/schemas/Item"},
+                            "contentSchema": Item.model_json_schema(mode="serialization"),
                         },
                         "event": {"type": "string"},
                         "id": {"type": "string"},
@@ -177,8 +178,37 @@ async def items():
     return EventSourceResponse(stream_items(), send_timeout=30)
 ```
 
-If `Item` is also a request body and its input and output schemas differ, for example because a field
-has a default, FastAPI names them `Item-Input` and `Item-Output`. Refer to `Item-Output` then.
+Notes on the event schema:
+
+- Describe events with `itemSchema`, not with `schema`, which stands for the stream as a whole.
+  FastAPI documents that as a string, so a model there, or in `"model"`, contradicts it.
+- `itemSchema` comes from OpenAPI 3.2, but FastAPI marks its documents as 3.1.0. Tools that do not
+  know the keyword may ignore it.
+- `model_json_schema()` works here only for a model that contains no other models or enums: their
+  `#/$defs/...` references do not resolve inside an OpenAPI document. If another route returns such a
+  model, refer to it with `{"$ref": "#/components/schemas/Item"}`. If it is also a request body and its
+  input and output schemas differ, for example because a field has a default, the name is `Item-Output`.
+
+FastAPI documents every `"model"` in `responses` with the media type of the `response_class`. Since
+5.0.0 that is `text/event-stream`, also for error responses, although `HTTPException` sends JSON.
+Declare the content of errors explicitly:
+
+```python
+class Problem(BaseModel):
+    detail: str
+
+not_found = {
+    404: {
+        "description": "Not found",
+        "content": {
+            "application/json": {"schema": Problem.model_json_schema(mode="serialization")}
+        },
+    }
+}
+```
+
+To get the OpenAPI document of earlier versions back, use a subclass of `EventSourceResponse` with
+`media_type = None` as the `response_class`. The stream is still sent as `text/event-stream`.
 
 For a simple stream, the endpoint can be the generator itself:
 

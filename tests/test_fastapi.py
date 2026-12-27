@@ -28,11 +28,10 @@ ITEM_EVENT = (
 )
 
 
-def sse_responses(schema_name):
-    """The recipe of the README, for the model Item."""
+def sse_responses(content_schema):
+    """The recipe of the README."""
     return {
         200: {
-            "model": Item,
             "content": {
                 "text/event-stream": {
                     "itemSchema": {
@@ -42,9 +41,7 @@ def sse_responses(schema_name):
                             "data": {
                                 "type": "string",
                                 "contentMediaType": "application/json",
-                                "contentSchema": {
-                                    "$ref": f"#/components/schemas/{schema_name}"
-                                },
+                                "contentSchema": content_schema,
                             },
                             "event": {"type": "string"},
                             "id": {"type": "string"},
@@ -101,14 +98,16 @@ def test_openapi_whenResponseClassSet_thenDocumentsEventStream():
     assert list(documented_content(app, "/items")) == ["text/event-stream"]
 
 
-def test_openapi_whenRecipeUsed_thenItemSchemaEqualsFastAPIsOwn():
+def test_openapi_whenRecipeUsed_thenDescribesItemsLikeFastAPIsOwn():
     # Two applications: in a shared one, FastAPI's own endpoint would register the
-    # model and hide that the recipe did not.
+    # model and hide a reference that does not resolve.
     app = FastAPI()
     builtin_app = FastAPI()
 
     @app.get(
-        "/items", response_class=EventSourceResponse, responses=sse_responses("Item")
+        "/items",
+        response_class=EventSourceResponse,
+        responses=sse_responses(Item.model_json_schema(mode="serialization")),
     )
     async def items():
         return EventSourceResponse(item_events())
@@ -118,29 +117,32 @@ def test_openapi_whenRecipeUsed_thenItemSchemaEqualsFastAPIsOwn():
         yield ITEM
 
     ours = documented_content(app, "/items")
-    builtin = documented_content(builtin_app, "/items")
-    assert list(ours) == ["text/event-stream"]
-    assert (
-        ours["text/event-stream"]["itemSchema"]
-        == builtin["text/event-stream"]["itemSchema"]
-    )
-    assert (
-        app.openapi()["components"]["schemas"]["Item"]
-        == builtin_app.openapi()["components"]["schemas"]["Item"]
-    )
+    builtin = documented_content(builtin_app, "/items")["text/event-stream"]
+    # FastAPI refers to the model, the recipe contains it.
+    data = builtin["itemSchema"]["properties"]["data"]
+    assert data["contentSchema"] == {"$ref": "#/components/schemas/Item"}
+    data["contentSchema"] = builtin_app.openapi()["components"]["schemas"]["Item"]
+    # The whole stream is a string. With "model", it would have to be an Item as well.
+    assert ours == {
+        "text/event-stream": {
+            "schema": {"type": "string"},
+            "itemSchema": builtin["itemSchema"],
+        }
+    }
 
 
 def test_openapi_whenModelIsAlsoRequestBody_thenOutputSchemaNameResolves():
     app = FastAPI()
 
+    # The recipe registers no model. This route does, as request body and as response.
     @app.post("/items")
-    async def create(item: Item):
-        return None
+    async def create(item: Item) -> Item:
+        return item
 
     @app.get(
         "/items",
         response_class=EventSourceResponse,
-        responses=sse_responses("Item-Output"),
+        responses=sse_responses({"$ref": "#/components/schemas/Item-Output"}),
     )
     async def items():
         return EventSourceResponse(item_events())
@@ -149,3 +151,51 @@ def test_openapi_whenModelIsAlsoRequestBody_thenOutputSchemaNameResolves():
 
     assert "Item" not in schemas
     assert "createdAt" in schemas["Item-Output"]["properties"]
+
+
+class Problem(BaseModel):
+    detail: str
+
+
+def test_openapi_whenErrorDeclaredAsJsonContent_thenDocumentedAsJson():
+    """With "model", FastAPI would document the error as text/event-stream."""
+    app = FastAPI()
+    problem_schema = Problem.model_json_schema(mode="serialization")
+    not_found = {
+        "description": "Not found",
+        "content": {"application/json": {"schema": problem_schema}},
+    }
+
+    @app.get("/items", response_class=EventSourceResponse, responses={404: not_found})
+    async def items():
+        return EventSourceResponse(item_events())
+
+    responses = app.openapi()["paths"]["/items"]["get"]["responses"]
+
+    assert list(responses["200"]["content"]) == ["text/event-stream"]
+    assert responses["404"] == not_found
+
+
+def test_openapi_whenSubclassHasNoMediaType_thenErrorModelIsJsonAndStreamUnchanged():
+    """The way back to the OpenAPI document of 4.x."""
+
+    class UndocumentedEventSourceResponse(EventSourceResponse):
+        media_type = None
+
+    app = FastAPI()
+
+    @app.get(
+        "/items",
+        response_class=UndocumentedEventSourceResponse,
+        responses={404: {"model": Problem}},
+    )
+    async def items():
+        return UndocumentedEventSourceResponse(item_events())
+
+    responses = app.openapi()["paths"]["/items"]["get"]["responses"]
+    response = TestClient(app).get("/items")
+
+    assert "content" not in responses["200"]
+    assert list(responses["404"]["content"]) == ["application/json"]
+    assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+    assert response.content == ITEM_EVENT
