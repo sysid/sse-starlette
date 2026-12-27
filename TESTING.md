@@ -33,9 +33,9 @@ being green.
 
 ## Behaviour tests and issue regressions
 
-They run without a server and without a socket. Most of them call the response as an ASGI
+Most of them run without a server and without a socket. They call the response as an ASGI
 application with stub `send` and `receive` functions; a few go through Starlette's `TestClient`
-or an in-process HTTP client.
+or an in-process HTTP client. Where the behaviour depends on uvicorn, a test starts a real server.
 
 | File | Covers |
 |---|---|
@@ -44,16 +44,18 @@ or an in-process HTTP client.
 | `test_response_completion.py` | The closing `more_body=False` message is sent unless the client is gone |
 | `test_client_close_handler.py` | The close handler runs to completion after a disconnect |
 | `test_streaming_parity.py` | Behaviour kept in step with Starlette's `StreamingResponse` |
-| `test_multi_loop.py` | Several event loops and threads in one process |
+| `test_shutdown_detection.py` | Open streams end on shutdown: many streams, loops and threads |
+| `test_shutdown_uvicorn.py` | The same with a real uvicorn server, stopped by its flag and by SIGTERM |
+| `test_multi_loop.py` | One poll task per event loop and thread, `handle_exit()`, the switch for automatic draining |
 | `test_broadcasting_example.py`, `test_connection_limit_example.py` | Two of the programs in `examples/` |
-| `test_issue{N}.py` | One file per fixed issue, named after its number; most of the shutdown behaviour is tested here |
+| `test_issue{N}.py` | One file per fixed issue, named after its number |
 
 Conventions:
 
 - Test names follow `test_{method}_when{Condition}_then{Expected}`.
 - A bug fix comes with a test in `tests/test_issue{N}.py` that fails without the fix.
-- `tests/conftest.py` resets `AppStatus` and the per-thread shutdown state around every test,
-  and runs the tests on asyncio only. Trio is not tested.
+- `tests/conftest.py` resets `AppStatus` around every test and runs the tests on asyncio only.
+  Trio is not tested.
 - A test that checks whether the library stopped a generator records it in the generator's
   `finally` and reads the record before its own cancel. `except CancelledError` misses a
   generator that is closed at its `yield`, and the test's own cancel stops the generator too.
@@ -113,7 +115,7 @@ connection by 1.8 KB.
 
 ### Timings
 
-[asv](https://asv.readthedocs.io) (airspeed velocity) measures how long five workloads take on
+[asv](https://asv.readthedocs.io) (airspeed velocity) measures how long six workloads take on
 two commits and prints the ratio. The workloads are in `benchmarks/benchmarks/response.py`.
 
 ```bash
@@ -131,9 +133,9 @@ sequenceDiagram
     A->>E: build a wheel of each commit
     loop two rounds, order alternating
         A->>E: install the wheel of base
-        E-->>A: timings of the five workloads
+        E-->>A: timings of the six workloads
         A->>E: install the wheel of head
-        E-->>A: timings of the five workloads
+        E-->>A: timings of the six workloads
     end
     A-->>R: table with before, after and ratio
     R-->>R: print it, and in CI add it to the job summary
@@ -193,8 +195,9 @@ before choosing a threshold.
 ### Release log
 
 `benchmarks/releases.md` has one line per release: the four counts of the budgets, and the
-timings as ratios to the release before it. It answers what a pull request cannot: how the
-cost of a connection moved over many releases.
+timings as ratios to the release before it. `time_disconnect_10k_connections_at_once` is not in
+the log: the releases recorded before it existed have no value for it. The log answers what a pull
+request cannot: how the cost of a connection moved over many releases.
 
 ```mermaid
 flowchart LR

@@ -7,20 +7,25 @@ and what the client and the ASGI server see. All of it lives in `sse_starlette/s
 
 ```mermaid
 flowchart TD
-    A["__call__(scope, receive, send)"] --> WS{"websocket scope?"}
-    WS -- yes --> WRAP["wrap send:<br/>websocket.http.response.*"] --> HEAD
-    WS -- no --> HEAD{"HEAD request?"}
-    HEAD -- "yes (#218)" --> H1["start + empty body<br/>send_timeout applies,<br/>no stream, no tasks"] --> BG
-    HEAD -- no --> TG["race group:<br/>race of the response tasks"]
-    TG -. "http.disconnect: started<br/>in the outer group" .-> CH["close handler<br/>shielded, bounded by<br/>close_handler_timeout"]
-    TG -- "exits, however the stream ended" --> CLOSE["finally: _close_body_iterator()<br/>shielded, bounded by cleanup_timeout<br/>(#245, #234),<br/>then a sync source's close()<br/>shielded, no timeout (#253)"]
-    CLOSE --> JOIN["outer group exits:<br/>waits for the close handler"]
-    CH -.-> JOIN
-    JOIN --> ERR{"exception or<br/>outside cancellation?"}
-    ERR -- yes --> RAISE["propagates out of __call__<br/>no closing frame, no background"]
-    ERR -- no --> OWED{"closing frame owed?<br/>(#235)"}
-    OWED -- yes --> FRAME["send more_body=False<br/>send_timeout applies, OSError swallowed"] --> BG
-    OWED -- no --> BG["background task, if any"]
+  call["__call__"] --> ws{"websocket scope?"}
+  ws -->|yes| wrap["wrap send:<br/>websocket.http.response.*"]
+  ws -->|no| head{"HEAD request?"}
+  head -->|yes| empty["headers and empty body"]
+  head -->|no| race["race group:<br/>the response tasks"]
+  wrap --> race
+  race -->|"on http.disconnect"| handler["close handler"]
+  race -->|exits| close["close the body iterator"]
+  handler --> join["outer group exits"]
+  close --> join
+  join --> err{"exception or<br/>outside cancellation?"}
+  err -->|yes| raise["propagates out of __call__"]
+  err -->|no| owed{"closing frame owed?"}
+  owed -->|yes| frame["send more_body=False"]
+  owed -->|no| bg["background task, if any"]
+  frame --> bg
+  empty --> bg
+
+  classDef default fill:#ffffff,stroke:#57606a,color:#1f2328
 ```
 
 A HEAD request gets headers and an empty body without starting the stream (#218): an endless SSE
@@ -79,29 +84,33 @@ in one of two ways:
 
 ```mermaid
 flowchart LR
-    subgraph OG["outer group in __call__"]
-        subgraph TG["race group, in start order"]
-            S["cancel_on_finish(_stream_response)"]
-            P["cancel_on_finish(_ping)<br/>only when ping > 0 (#206)"]
-            X["cancel_on_finish(_listen_for_exit_signal_with_grace)"]
-            DS["data_sender_callable<br/>NOT wrapped"]
-            D["cancel_on_finish(listen_for_disconnect):<br/>_listen_for_disconnect,<br/>then start the close handler"]
-        end
-        H["_run_close_handler<br/>shielded, bounded by<br/>close_handler_timeout"]
+  subgraph outer["outer group in __call__"]
+    subgraph race["race group"]
+      stream["_stream_response"]
+      ping["_ping"]
+      exitsig["_listen_for_exit_signal_with_grace"]
+      sender["data_sender_callable"]
+      disc["listen_for_disconnect"]
     end
-    S -- returns --> CANCEL["task_group.cancel_scope.cancel()<br/>cancels every sibling"]
-    P -. "returns once active is False:<br/>in practice never first" .-> CANCEL
-    X -- returns --> CANCEL
-    D -- "http.disconnect" --> CANCEL
-    D -. "http.disconnect: start_soon" .-> H
-    TG -- "any task raises" --> FAIL["race cancelled,<br/>exception leaves __call__"]
-    H -- raises --> FAIL
+    handler["_run_close_handler"]
+  end
+  stream -->|returns| cancel["race cancelled:<br/>every sibling ends"]
+  ping -->|returns| cancel
+  exitsig -->|returns| cancel
+  disc -->|returns| cancel
+  disc -->|"starts on disconnect"| handler
+  race -->|"any task raises"| fail["exception leaves __call__"]
+  handler -->|raises| fail
+
+  class outer,race boundary
+  classDef default fill:#ffffff,stroke:#57606a,color:#1f2328
+  classDef boundary fill:none,stroke:#57606a
 ```
 
 | Task | Returns (and so ends the stream) when | Raises |
 |---|---|---|
 | `_stream_response` | the iterator is exhausted and the closing frame was sent | generator errors, encoding errors, `SendTimeoutError`, send errors |
-| `_ping` | it wakes from its sleep and `active` is `False`; in practice the task that turned it off has ended the race already | `SendTimeoutError`, send errors |
+| `_ping`; not started when `ping` is 0 (#206) | it wakes from its sleep and `active` is `False`; in practice the task that turned it off has ended the race already | `SendTimeoutError`, send errors |
 | `_listen_for_exit_signal_with_grace` | the exit signal fired and the grace period, if any, has elapsed or `active` turned `False` | — |
 | `listen_for_disconnect` | `http.disconnect` arrived: `_listen_for_disconnect` records the message and returns, the close handler is started in the outer group | — |
 | `data_sender_callable` | never ends the stream by returning | its errors |
@@ -196,25 +205,29 @@ done"; a cycle is a deadlock:
 
 ```mermaid
 flowchart LR
-    subgraph A["handler in the teardown: cycle"]
-        direction TB
-        A1["handler"] -- "starts after" --> A2["race group exit"]
-        A2 -- "waits for" --> A3["worker thread<br/>blocked in queue.get()"]
-        A3 -- "waits for the item<br/>the handler puts" --> A1
-    end
-    subgraph B["handler shielded in the race: cycle"]
-        direction TB
-        B1["iterator close"] -- "starts after" --> B2["race group exit"]
-        B2 -- "waits for" --> B3["handler"]
-        B3 -- "waits for" --> B4["producer<br/>blocked in send()"]
-        B4 -- "released only by" --> B1
-    end
-    subgraph C["handler in the outer group (4.0.0): no cycle"]
-        direction TB
-        C0["outer group exit"] -- "waits for" --> C1["handler"]
-        C0 -- "waits for" --> C2["iterator close"]
-        C2 -- "starts after" --> C3["race group exit"]
-    end
+  subgraph teardown["handler in the teardown: cycle"]
+    direction TB
+    a1["handler"] -->|"starts after"| a2["race group exit"]
+    a2 -->|"waits for"| a3["worker thread<br/>blocked in queue.get()"]
+    a3 -->|"waits for stop item of"| a1
+  end
+  subgraph shielded["handler shielded in the race: cycle"]
+    direction TB
+    b1["iterator close"] -->|"starts after"| b2["race group exit"]
+    b2 -->|"waits for"| b3["handler"]
+    b3 -->|"waits for"| b4["producer<br/>blocked in send()"]
+    b4 -->|"released only by"| b1
+  end
+  subgraph outer["handler in the outer group (4.0.0): no cycle"]
+    direction TB
+    c0["outer group exit"] -->|"waits for"| c1["handler"]
+    c0 -->|"waits for"| c2["iterator close"]
+    c2 -->|"starts after"| c3["race group exit"]
+  end
+
+  class teardown,shielded,outer boundary
+  classDef default fill:#ffffff,stroke:#57606a,color:#1f2328
+  classDef boundary fill:none,stroke:#57606a
 ```
 
 In the outer group nothing in the teardown waits for the handler, and the handler waits for
@@ -458,7 +471,7 @@ stream is cancelled at once.
 ```mermaid
 sequenceDiagram
     participant U as uvicorn
-    participant W as _shutdown_watcher
+    participant W as poll task of the loop
     participant X as exit listener
     participant G as generator
     participant S as _stream_response
@@ -466,7 +479,7 @@ sequenceDiagram
     participant C as ASGI server
     U->>U: SIGTERM, patched handle_exit sets AppStatus.should_exit
     W->>W: polls every 0.5s, sees should_exit
-    W->>X: event.set()
+    W->>X: finishes, sets the event of every stream
     Note over X: shutdown_event.set() if given, grace period 0
     X->>T: returns, cancel_on_finish cancels siblings
     T-->>S: CancelledError while waiting in anext
@@ -483,8 +496,8 @@ If the cancellation hits a data or ping send in flight instead, no closing frame
 
 ## Flow 4: Server Shutdown WITH Cooperative Shutdown (#167)
 
-When `shutdown_event` and `shutdown_grace_period > 0` are given. The generator watches the event,
-yields a farewell and returns.
+When `shutdown_event` and `shutdown_grace_period > 0` are given. A generator that watches the event
+yields a farewell and returns. One that ignores it is cancelled when the grace period expires.
 
 ```mermaid
 sequenceDiagram
@@ -493,45 +506,27 @@ sequenceDiagram
     participant S as _stream_response
     participant T as __call__
     participant C as ASGI server
-    X->>X: exit signal seen
+    Note over X: exit signal seen
     X->>G: shutdown_event.set()
-    par grace period
-        X->>X: sleep(shutdown_grace_period)
-    and generator cooperates
+    Note over X: grace period starts
+    alt generator ends within the grace period
         G-->>S: farewell event
         S->>C: farewell chunk
         G-->>S: StopAsyncIteration
         S->>C: closing frame, more_body=False
-        Note over S: active = False
-    end
-    S->>T: returns, cancel_on_finish cancels siblings, incl. the grace sleep
-    T->>G: aclose() (no-op)
-    Note over T: no closing frame owed, the farewell reached the client
-    T->>T: background task
-```
-
-### Sub-scenario: Generator Ignores `shutdown_event` (Grace Expires)
-
-```mermaid
-sequenceDiagram
-    participant X as exit listener
-    participant G as generator
-    participant S as _stream_response
-    participant T as __call__
-    participant C as ASGI server
-    X->>G: shutdown_event.set()
-    par grace period
-        X->>X: sleep(shutdown_grace_period)
-    and generator keeps going
+        S->>T: returns, cancel_on_finish cancels siblings
+        T->>G: aclose() (no-op)
+        Note over T: no closing frame owed
+    else generator ignores the event
         G-->>S: more events
         S->>C: chunks
+        Note over X: grace period elapsed
+        X->>T: returns, cancel_on_finish cancels siblings
+        T-->>S: CancelledError
+        S-->>G: CancelledError, force-cancelled
+        T->>G: aclose(), shielded
+        T->>C: owed closing frame, unless a send was cut
     end
-    Note over X: grace period elapsed
-    X->>T: returns, cancel_on_finish cancels siblings
-    T-->>S: CancelledError
-    S-->>G: CancelledError, force-cancelled
-    T->>G: aclose(), shielded
-    T->>C: owed closing frame, unless a send was cut
     T->>T: background task
 ```
 
@@ -623,19 +618,10 @@ the stream running until another task ends it.
 
 The ASGI server, a middleware or a caller's cancel scope cancels the task running `__call__`.
 
-```mermaid
-sequenceDiagram
-    participant O as outer scope
-    participant T as __call__
-    participant S as response tasks
-    participant G as generator
-    O->>T: cancel
-    T-->>S: CancelledError into every task
-    Note over S: possibly during the start send: _entered_iterator is None,<br/>only the iterable's own aclose() can be used
-    T->>G: aclose(), shielded so it can still await, bounded by cleanup_timeout
-    T-->>O: CancelledError propagates
-    Note over T: no closing frame, no background task
-```
+Every task gets `CancelledError`. The body iterator is then closed, shielded so that its cleanup can
+still await, and `CancelledError` leaves `__call__`: no closing frame, no background task. If the
+cancellation lands during the start send, `_entered_iterator` is still `None`, so only the
+iterable's own `aclose()` can be used.
 
 A close handler that is running at that moment is shielded: the cancellation waits for it, for up
 to `close_handler_timeout`.
@@ -674,49 +660,66 @@ cancel handler. The farewell `send_nowait()` then hit the closed stream, and the
 
 ```mermaid
 flowchart TD
-    subgraph L1["Layer 1: signal capture, process-wide"]
-        SIG["SIGTERM / SIGINT"] --> HE["uvicorn Server.handle_exit<br/>monkey-patched at import"]
-        HE -- "if enable_automatic_graceful_drain" --> SE["AppStatus.should_exit = True"]
-        HE --> ORIG["original uvicorn handler"]
-        APP["application code"] -- "manual" --> SE
-        FB["fallback (#132): Server.should_exit via<br/>signal.getsignal(SIGTERM).__self__<br/>re-resolved every poll, never copied (#211)"]
-    end
-    subgraph L2["Layer 2: broadcast, one watcher per thread"]
-        WA["_shutdown_watcher, thread A<br/>polls every 0.5s"]
-        WB["_shutdown_watcher, thread B<br/>polls every 0.5s"]
-        WA --> E1["ev1.set()"]
-        WA --> E2["ev2.set()"]
-        WB --> E3["ev3.set()"]
-    end
-    SE --> WA
-    SE --> WB
-    FB -. "if enable_automatic_graceful_drain" .-> WA
-    FB -. "if enable_automatic_graceful_drain" .-> WB
-    E1 --> LX["_listen_for_exit_signal returns<br/>in each response"]
-    E2 --> LX
-    E3 --> LX
+  subgraph capture["Layer 1: signal capture, process-wide"]
+    sig["SIGTERM / SIGINT"] --> patched["AppStatus.handle_exit<br/>patched into uvicorn"]
+    patched --> flag["AppStatus.should_exit"]
+    patched -->|calls| original["uvicorn's own handler"]
+    original --> server["uvicorn Server.should_exit"]
+    app["application code"] -->|"sets it manually"| flag
+  end
+  subgraph watch["Layer 2: one _Watcher per event loop"]
+    polla["poll task of loop A<br/>every 0.5s"]
+    pollb["poll task of loop B<br/>every 0.5s"]
+  end
+  flag -->|polled| watch
+  server -.->|"polled as fallback"| watch
+  polla -->|"sets one event each"| streamsa["streams on loop A"]
+  pollb -->|"sets one event each"| streamsb["streams on loop B"]
+
+  class original,server,app external
+  class capture,watch boundary
+  classDef default fill:#ffffff,stroke:#57606a,color:#1f2328
+  classDef boundary fill:none,stroke:#57606a
+  classDef external fill:#f6f8fa,stroke:#57606a,color:#1f2328,stroke-dasharray:4 3
 ```
 
-- Each response registers its own `anyio.Event` in the thread's `_ShutdownState`. One watcher
-  per thread (`threading.local`, #152) broadcasts to all responses in that thread, then sets
-  `watcher_started = False` so a reused loop can start a new one.
-- `_listen_for_exit_signal` returns at once if `AppStatus.should_exit` is already set. It checks
-  again after registering its event, so a signal between the first check and the registration is
-  not lost.
+- The first response on a loop starts the poll task, and all responses of the loop wait for it
+  (#152). Each waits on its own event in `_Watcher.waiters`, and one done callback of the task sets
+  them all. They do not use `await task`: a cancelled response would cancel the task for all others.
+  Nor `asyncio.wait({task})`: it adds a callback to the task per response, and removing one scans
+  them all, so many clients disconnecting at once would block the loop for quadratic time.
+- `_watchers` maps each loop to its `_Watcher`, which holds the poll task. The key is the loop, not
+  the thread, because a task belongs to its loop (#140). A loop closed without cancelling its tasks
+  therefore cannot affect the next loop on the same thread.
+- Both references in `_watchers` are weak. The task refers to its loop, so a strong reference to the
+  watcher would keep the closed loop in memory.
+- `_listen_for_exit_signal` returns at once if shutdown is already requested. The poll task may be
+  asleep at that moment, and a new stream must not stay open until its next poll.
+- If other code cancels the poll task, all streams of that loop end.
 - Detection latency is up to one poll interval (0.5s).
-- The watcher is started with asyncio's `loop.create_task`. Without a running asyncio loop
-  (e.g. trio, which the tests exclude) no watcher starts. Only an `AppStatus.should_exit` that is
-  already set when a response starts then ends it.
+- Without a running asyncio loop (e.g. trio, which the tests only simulate) each response polls
+  for itself. This is best effort.
 - `AppStatus.disable_automatic_graceful_drain()` turns off both the patched flag and the fallback.
   The application then has to set `AppStatus.should_exit` itself, or streams never end on
   shutdown.
 
+The fallback covers a uvicorn whose handler was not patched (#132). Each poll finds the server
+through the registered signal handler, `signal.getsignal(signal.SIGTERM).__self__`, and reads its
+`should_exit`.
+
 The fallback is server-scoped on purpose (#211). `AppStatus.should_exit` is process-global and
 never reset. Copying one server's exit into it would cancel every stream of every later server in
-the process. Resolving the server only once, when the watcher starts, has the same effect for a
-server started within one poll interval: the old watcher still holds the stopped server. uvicorn
+the process. Resolving the server only once, when the poll task starts, has the same effect for a
+server started within one poll interval: the old poll task still holds the stopped server. uvicorn
 restores the SIGTERM handler only after `serve()` returns, so re-resolving still finds a server
 that is draining.
+
+Two uvicorn stops are not detected, and an open stream then keeps the server from stopping. In both
+cases the application has to set `AppStatus.should_exit`:
+
+- The server runs outside the main thread and is stopped through its own `should_exit`. uvicorn
+  installs no signal handler there, so the fallback cannot find the server.
+- `limit_max_requests` is reached. uvicorn does not set `should_exit` in this case.
 
 ---
 

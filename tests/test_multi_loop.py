@@ -1,81 +1,66 @@
 """
 Tests for multi-loop and thread safety scenarios.
 
-- Issue #140: Multi-loop safety (thread isolation)
-- Issue #149: handle_exit cannot signal context-local events (FIXED via watcher)
-- Issue #152: Watcher task leak (FIXED by using threading.local instead of ContextVar)
+- Issue #140: Multi-loop safety (one poll task per event loop)
+- Issue #149: handle_exit cannot signal context-local events (FIXED via polling)
+- Issue #152: Watcher task leak (FIXED by sharing the poll task of the loop)
+
+Whole streams on several loops and threads are covered in test_shutdown_detection.py.
 
 Setup/teardown handled by conftest.reset_shutdown_state fixture.
 """
 
 import asyncio
+import gc
 import threading
+import weakref
 from typing import List
 
 import pytest
 
+import sse_starlette.sse as sse_module
 from sse_starlette.sse import (
     AppStatus,
     EventSourceResponse,
-    _get_shutdown_state,
 )
+
+
+@pytest.fixture
+def poll_tasks(monkeypatch):
+    """Record every poll task that starts. The real polling still runs."""
+    started: List = []
+    poll_for_shutdown = sse_module._poll_for_shutdown
+
+    async def recording_poll():
+        started.append(asyncio.current_task())
+        await poll_for_shutdown()
+
+    monkeypatch.setattr(sse_module, "_poll_for_shutdown", recording_poll)
+    return started
 
 
 class TestMultiLoopSafety:
     """Test suite for multi-loop and thread safety."""
 
-    def test_same_thread_shares_state(self):
-        """Test that same thread shares shutdown state (Issue #152 fix).
-
-        With threading.local, all code in the same thread shares state,
-        preventing multiple watchers from being spawned.
-        """
-
-        async def get_state():
-            return _get_shutdown_state()
-
-        # Run in different asyncio event loops (still same thread)
-        loop1 = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop1)
-        try:
-            state_a = loop1.run_until_complete(get_state())
-        finally:
-            loop1.close()
-
-        loop2 = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop2)
-        try:
-            state_b = loop2.run_until_complete(get_state())
-        finally:
-            loop2.close()
-
-        # With threading.local, same thread = same state
-        assert state_a is state_b, "Same thread should share state (Issue #152 fix)"
-
-    def test_thread_isolation(self):
-        """Test that shutdown state is isolated between different threads."""
-        states: List = []
+    def test_thread_isolation(self, poll_tasks):
+        """Test that the poll task is isolated between different threads."""
         errors: List = []
 
-        def get_state_in_thread():
-            """Get state in a new thread with its own event loop."""
+        async def wait_briefly():
+            waiting = asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            await asyncio.sleep(0.05)
+            waiting.cancel()
+
+        def run_in_thread():
+            """Wait for shutdown in a new thread with its own event loop."""
             try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-
-                async def get_state():
-                    return _get_shutdown_state()
-
-                state = loop.run_until_complete(get_state())
-                states.append(state)
-                loop.close()
+                asyncio.run(wait_briefly())
             except Exception as e:
                 errors.append(e)
 
-        # Get state in multiple threads
         threads = []
         for _ in range(3):
-            thread = threading.Thread(target=get_state_in_thread)
+            thread = threading.Thread(target=run_in_thread)
             threads.append(thread)
             thread.start()
 
@@ -83,18 +68,66 @@ class TestMultiLoopSafety:
             thread.join()
 
         assert not errors, f"Errors occurred: {errors}"
-        assert len(states) == 3
-        assert len(set(id(s) for s in states)) == 3, (
-            "States should be unique per thread"
+        assert len(poll_tasks) == 3
+        assert len(set(id(t) for t in poll_tasks)) == 3, (
+            "Poll tasks should be unique per thread"
         )
+
+    async def test_pollTask_whenManyStreamsWait_thenHoldsOneCallback(self, poll_tasks):
+        """
+        A callback per stream makes a mass disconnect quadratic: a task scans its whole
+        callback list whenever one is removed.
+        """
+        waiting = [
+            asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            for _ in range(50)
+        ]
+        await asyncio.sleep(0.05)
+
+        callbacks = len(poll_tasks[0]._callbacks or [])
+
+        for task in waiting:
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        assert callbacks <= 1, f"{callbacks} callbacks for {len(waiting)} streams"
+
+    async def test_pollTask_whenCancelledByOtherCode_thenAllStreamsEnd(
+        self, poll_tasks
+    ):
+        waiting = [
+            asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            for _ in range(3)
+        ]
+        await asyncio.sleep(0.05)
+
+        poll_tasks[0].cancel()
+
+        _, pending = await asyncio.wait(waiting, timeout=0.2)
+        for task in pending:
+            task.cancel()
+        assert not pending, f"{len(pending)} streams still wait for a dead poll task"
+
+    def test_closedLoop_whenStreamsStillWaited_thenIsNotKeptInMemory(self):
+        async def leave_streams_open():
+            for _ in range(3):
+                asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            await asyncio.sleep(0.05)
+
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(leave_streams_open())
+        loop.close()
+        ref = weakref.ref(loop)
+        del loop
+        gc.collect()
+        assert ref() is None
 
 
 class TestIssue149HandleExitSignaling:
     """
     Tests for Issue #149: handle_exit cannot signal context-local events.
 
-    Fixed by watcher pattern: a single watcher polls should_exit and
-    broadcasts to all registered events in the same thread.
+    Fixed by polling: one task per event loop polls should_exit, and all
+    streams of the loop wait for it.
     """
 
     async def test_handle_exit_wakes_waiting_task(self):
@@ -193,26 +226,21 @@ class TestIssue149HandleExitSignaling:
             AppStatus.enable_automatic_graceful_drain = original_drain
             AppStatus.original_handler = original_handler
 
-    async def test_all_tasks_share_same_shutdown_state(self):
+    async def test_all_tasks_share_same_shutdown_state(self, poll_tasks):
         """
-        Verify that all tasks created with asyncio.create_task() in the same thread
-        share the same _ShutdownState.
+        Verify that all tasks created with asyncio.create_task() on the same event
+        loop share the same poll task.
         """
-        state_ids = []
+        tasks = [
+            asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            for _ in range(3)
+        ]
+        await asyncio.sleep(0.05)
+        assert not any(task.done() for task in tasks)
 
-        async def get_state_in_task(task_id: int):
-            state = _get_shutdown_state()
-            state_ids.append((task_id, id(state)))
-
-        # Create multiple tasks
-        tasks = [asyncio.create_task(get_state_in_task(i)) for i in range(3)]
-        await asyncio.gather(*tasks)
-
-        # Verify all tasks got the same state instance
-        unique_ids = set(state_id for _, state_id in state_ids)
+        unique_ids = set(id(t) for t in poll_tasks)
         assert len(unique_ids) == 1, (
-            f"Expected all tasks to share one state, but found {len(unique_ids)} unique states. "
-            f"This indicates threading.local is not working as expected."
+            f"Expected all tasks to share one poll task, but found {len(unique_ids)}."
         )
 
 
@@ -224,7 +252,7 @@ class TestUvicornIntrospection:
         Test that uvicorn's should_exit flag is ignored when automatic draining
         is disabled.
 
-        The _shutdown_watcher checks uvicorn_server.should_exit as a fallback
+        The poll task checks uvicorn_server.should_exit as a fallback
         (Issue #132 fix), but this check should be bypassed when the user has
         disabled automatic draining.
         """

@@ -5,9 +5,10 @@ Issue #132: The monkey-patch of Server.handle_exit doesn't work with
 `uvicorn app:app` because uvicorn registers signal handlers BEFORE
 importing the app (uvicorn 0.29+).
 
-The fix: _shutdown_watcher() now checks both AppStatus.should_exit
+The fix: _shutdown_requested() checks both AppStatus.should_exit
 (monkey-patch worked) and uvicorn's Server.should_exit via signal
-handler introspection (monkey-patch failed).
+handler introspection (monkey-patch failed). Whole streams are covered in
+test_shutdown_detection.py and test_shutdown_uvicorn.py.
 
 Manual Test:
   # Terminal 1
@@ -27,9 +28,8 @@ import anyio
 
 from sse_starlette.sse import (
     AppStatus,
-    _get_shutdown_state,
+    EventSourceResponse,
     _get_uvicorn_server,
-    _shutdown_watcher,
 )
 
 
@@ -95,25 +95,21 @@ class TestUvicornServerIntrospection:
 
 
 class TestShutdownWatcherDualSource:
-    """Test _shutdown_watcher() detects shutdown from both sources."""
+    """Test that waiting for shutdown detects it from both sources."""
 
     async def test_detects_appstatus_should_exit(self):
         """Should detect when AppStatus.should_exit is set (monkey-patch worked)."""
-        state = _get_shutdown_state()
-        event = anyio.Event()
-        state.events.add(event)
 
         async def set_should_exit():
             await anyio.sleep(0.1)
             AppStatus.should_exit = True
 
         async with anyio.create_task_group() as tg:
-            tg.start_soon(_shutdown_watcher)
             tg.start_soon(set_should_exit)
 
-            # Wait for event to be signaled (with timeout)
+            # Wait for shutdown to be detected (with timeout)
             with anyio.fail_after(2):
-                await event.wait()
+                await EventSourceResponse._listen_for_exit_signal()
 
         assert AppStatus.should_exit is True
 
@@ -123,10 +119,6 @@ class TestShutdownWatcherDualSource:
         mock_server = MagicMock()
         mock_server.should_exit = False
 
-        state = _get_shutdown_state()
-        event = anyio.Event()
-        state.events.add(event)
-
         async def set_server_should_exit():
             await anyio.sleep(0.1)
             mock_server.should_exit = True
@@ -134,21 +126,17 @@ class TestShutdownWatcherDualSource:
         # Patch _get_uvicorn_server to return our mock
         with patch("sse_starlette.sse._get_uvicorn_server", return_value=mock_server):
             async with anyio.create_task_group() as tg:
-                tg.start_soon(_shutdown_watcher)
                 tg.start_soon(set_server_should_exit)
 
-                # Wait for event to be signaled (with timeout)
+                # Wait for shutdown to be detected (with timeout)
                 with anyio.fail_after(2):
-                    await event.wait()
+                    await EventSourceResponse._listen_for_exit_signal()
 
         # Issue #211: server-scoped exit must not latch the process-global flag
         assert AppStatus.should_exit is False
 
     async def test_fallback_when_no_uvicorn_server(self):
         """Should work when _get_uvicorn_server returns None."""
-        state = _get_shutdown_state()
-        event = anyio.Event()
-        state.events.add(event)
 
         async def set_should_exit():
             await anyio.sleep(0.1)
@@ -157,10 +145,7 @@ class TestShutdownWatcherDualSource:
         # Ensure no uvicorn server is found
         with patch("sse_starlette.sse._get_uvicorn_server", return_value=None):
             async with anyio.create_task_group() as tg:
-                tg.start_soon(_shutdown_watcher)
                 tg.start_soon(set_should_exit)
 
                 with anyio.fail_after(2):
-                    await event.wait()
-
-        assert event.is_set()
+                    await EventSourceResponse._listen_for_exit_signal()

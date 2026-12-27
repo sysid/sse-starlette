@@ -37,8 +37,7 @@ are deliberate divergences — DO NOT "fix" them without reading the rationale:
 import asyncio
 import logging
 import signal
-import threading
-from dataclasses import dataclass, field
+import weakref
 from datetime import datetime, timezone
 from typing import (
     Any,
@@ -51,7 +50,6 @@ from typing import (
     Iterator,
     Mapping,
     Optional,
-    Set,
     Union,
 )
 
@@ -67,31 +65,6 @@ from sse_starlette.event import ServerSentEvent, ensure_bytes
 
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class _ShutdownState:
-    """Per-thread state for shutdown coordination.
-
-    Issue #152 fix: Uses threading.local() instead of ContextVar to ensure
-    one watcher per thread rather than one per async context.
-    """
-
-    events: Set[anyio.Event] = field(default_factory=set)
-    watcher_started: bool = False
-
-
-# Each thread gets its own shutdown state (one event loop per thread typically)
-_thread_state = threading.local()
-
-
-def _get_shutdown_state() -> _ShutdownState:
-    """Get or create shutdown state for the current thread."""
-    state = getattr(_thread_state, "shutdown_state", None)
-    if state is None:
-        state = _ShutdownState()
-        _thread_state.shutdown_state = state
-    return state
 
 
 def _get_uvicorn_server():
@@ -117,57 +90,62 @@ def _get_uvicorn_server():
     return None
 
 
-async def _shutdown_watcher() -> None:
+def _shutdown_requested() -> bool:
     """
-    Poll for shutdown and broadcast to all events in this context.
-
-    One watcher runs per thread (event loop). Checks two shutdown sources:
-    1. AppStatus.should_exit - set when our monkey-patch works
+    Check both shutdown sources:
+    1. AppStatus.should_exit - set when our monkey-patch works, or manually
     2. uvicorn Server.should_exit - via signal handler introspection (Issue #132 fix)
-
-    When either becomes True, signals all registered events.
     """
-    state = _get_shutdown_state()
+    if AppStatus.should_exit:
+        return True
+    if not AppStatus.enable_automatic_graceful_drain:
+        return False
+    # Issue #211: look the server up on every poll, a poll task can outlive the server it
+    # first saw. uvicorn restores the SIGTERM handler only after serve() returns, so a
+    # draining server is still found here.
+    # Do NOT copy its flag into the process-global AppStatus.should_exit; nothing resets
+    # it, so every later server in the process would be cancelled.
+    server = _get_uvicorn_server()
+    return server is not None and server.should_exit
 
-    try:
-        while True:
-            # Re-resolve each poll (Issue #211): a watcher can outlive the server it
-            # first saw. uvicorn restores the SIGTERM handler only after serve()
-            # returns, so a draining server is still found here.
-            uvicorn_server = _get_uvicorn_server()
-            # Check our flag (monkey-patch worked or manually set)
-            if AppStatus.should_exit:
-                break
-            # Check uvicorn's flag directly (monkey-patch failed - Issue #132).
-            # Issue #211: do NOT copy it into the process-global AppStatus.should_exit;
-            # nothing resets it, so every later server in the process would be cancelled.
-            if (
-                AppStatus.enable_automatic_graceful_drain
-                and uvicorn_server is not None
-                and uvicorn_server.should_exit
-            ):
-                break
-            await anyio.sleep(0.5)
 
-        # Shutdown detected - broadcast to all waiting events
-        for event in list(state.events):
+async def _poll_for_shutdown() -> None:
+    while not _shutdown_requested():
+        await anyio.sleep(0.5)
+
+
+class _Watcher:
+    """The one poll task of an event loop, and the streams that wait for it."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.waiters: set[anyio.Event] = set()
+        self.task = loop.create_task(_poll_for_shutdown())
+        # Not a `finally` in the task: a task cancelled before its first step skips it.
+        # The callback also keeps the watcher alive as long as the task runs.
+        self.task.add_done_callback(self._wake_all)
+
+    def _wake_all(self, _: asyncio.Task[None]) -> None:
+        for event in self.waiters:
             event.set()
-    finally:
-        # Allow watcher to be restarted if loop is reused
-        state.watcher_started = False
 
-
-def _ensure_watcher_started_on_this_loop() -> None:
-    """Ensure the shutdown watcher is running for this thread (event loop)."""
-    state = _get_shutdown_state()
-    if not state.watcher_started:
-        state.watcher_started = True
+    async def wait(self) -> None:
+        # Not `asyncio.wait({self.task})`: it adds a callback to the task per stream, and
+        # removing one scans them all, so a mass disconnect would take quadratic time.
+        event = anyio.Event()
+        self.waiters.add(event)
         try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(_shutdown_watcher())
-        except RuntimeError:
-            # No running loop - shouldn't happen in normal use
-            state.watcher_started = False
+            await event.wait()
+        finally:
+            self.waiters.discard(event)
+
+
+# The watcher of each event loop (Issue #152). Keyed by loop because a task belongs
+# to its loop: never await a task of another loop (Issue #140).
+# Both references are weak: the task refers to its loop, so a strong one would keep the
+# key alive, and a closed loop would never be freed.
+_watchers: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.ref[_Watcher]
+] = weakref.WeakKeyDictionary()
 
 
 def _wrap_websocket_denial_send(send: Send) -> Send:
@@ -620,23 +598,23 @@ class EventSourceResponse(Response):
 
     @staticmethod
     async def _listen_for_exit_signal() -> None:
-        """Wait for shutdown signal via the shared watcher."""
-        if AppStatus.should_exit:
-            return
-
-        _ensure_watcher_started_on_this_loop()
-
-        state = _get_shutdown_state()
-        event = anyio.Event()
-        state.events.add(event)
+        """Wait for the one poll task of this event loop."""
+        if _shutdown_requested():
+            return  # the shared task may be asleep: do not wait for its next poll
 
         try:
-            # Double-check after registration
-            if AppStatus.should_exit:
-                return
-            await event.wait()
-        finally:
-            state.events.discard(event)
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Not asyncio (e.g. trio): there is no loop to share a task on
+            await _poll_for_shutdown()
+            return
+
+        ref = _watchers.get(loop)
+        watcher = ref() if ref is not None else None
+        if watcher is None or watcher.task.done():
+            watcher = _Watcher(loop)
+            _watchers[loop] = weakref.ref(watcher)
+        await watcher.wait()
 
     async def _listen_for_exit_signal_with_grace(self) -> None:
         """Wait for shutdown signal, then optionally give generator a grace period.

@@ -50,7 +50,7 @@ app = Starlette(routes=[Route("/events", sse_endpoint)])
 - **Async/Await**: Built on modern Python async patterns
 - **Connection Management**: Automatic client disconnect detection
 - **Graceful Shutdown**: Proper cleanup on server termination with cooperative shutdown support
-- **Thread Safety**: Context-local event management for multi-threaded applications
+- **Thread Safety**: Streams can run in several threads, each with its own event loop
 - **Multi-Loop Support**: Works correctly with multiple asyncio event loops
 
 For a detailed look at the internal task coordination, shutdown detection, and cancellation
@@ -119,31 +119,43 @@ return EventSourceResponse(
 
 ### Multi-Threaded Usage
 
-sse-starlette now supports usage in multi-threaded applications and with multiple asyncio event loops:
+Streams can run in several threads, each with its own asyncio event loop:
 
 ```python
-import threading
 import asyncio
+import threading
+
+import uvicorn
+from starlette.applications import Starlette
+from starlette.routing import Route
+
 from sse_starlette import EventSourceResponse
+from sse_starlette.sse import AppStatus
 
-def run_sse_in_thread():
-    """SSE streaming works correctly in separate threads"""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    
-    async def thread_events():
-        for i in range(5):
-            yield {"data": f"Thread event {i}"}
-            await asyncio.sleep(1)
-    
-    # This works without "Event bound to different loop" errors
-    response = EventSourceResponse(thread_events())
-    loop.close()
+async def events():
+    for i in range(5):
+        yield {"data": f"{threading.current_thread().name}: event {i}"}
+        await asyncio.sleep(1)
 
-# Start SSE in multiple threads
-for i in range(3):
-    thread = threading.Thread(target=run_sse_in_thread)
+async def endpoint(request):
+    return EventSourceResponse(events())
+
+app = Starlette(routes=[Route("/", endpoint)])
+
+# Each server runs its own event loop in its own thread
+servers = [uvicorn.Server(uvicorn.Config(app, port=port)) for port in (8001, 8002)]
+threads = [threading.Thread(target=server.run) for server in servers]
+for thread in threads:
     thread.start()
+
+try:
+    for thread in threads:
+        thread.join()
+except KeyboardInterrupt:
+    # uvicorn handles signals only in the main thread, so stop the servers here
+    AppStatus.should_exit = True  # ends the open streams
+    for server in servers:
+        server.should_exit = True
 ```
 
 ### Database Streaming (Thread-Safe)
@@ -375,7 +387,7 @@ already closed. Release such a resource in one place only: the generator's `fina
 
 ## Testing
 
-Shutdown state is kept per thread and per server, so tests need no manual reset in the common case. That includes suites that start a real uvicorn server per test and stop it programmatically (`server.should_exit = True`): a stopped server does not affect streams served by a later one in the same process.
+Shutdown is detected per event loop and per server, so tests need no manual reset in the common case. That includes suites that start a real uvicorn server per test and stop it programmatically (`server.should_exit = True`): a stopped server does not affect streams served by a later one in the same process.
 
 One exception: a real `SIGTERM`/`SIGINT` delivered to the process sets the process-wide `AppStatus.should_exit`, and nothing clears it (the process is expected to exit). If your tests send real signals to an in-process server and keep running, reset the flag between tests:
 
