@@ -41,7 +41,7 @@ import asyncio
 from typing import List, Optional
 
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 
 from sse_starlette import EventSourceResponse, ServerSentEvent
@@ -237,7 +237,8 @@ class MessageRequest(BaseModel):
     """Request body for the broadcast endpoint."""
 
     message: str
-    event: Optional[str] = None
+    # ServerSentEvent rejects line breaks. Checked here, the sender gets a 422, not a 500.
+    event: Optional[str] = Field(default=None, pattern=r"^[^\r\n]*$")
 
 
 # Global broadcaster instance - shared across all requests
