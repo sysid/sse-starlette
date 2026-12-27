@@ -475,7 +475,7 @@ class TestEventSourceResponse:
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("headers_fail", [False, True])
-    async def test_stream_closesSyncIterableItselfEvenBeforeIteration(
+    async def test_stream_whenSyncIterableHasClose_thenClosesItEvenBeforeIteration(
         self, headers_fail
     ):
         class Feed:
@@ -515,7 +515,7 @@ class TestEventSourceResponse:
         assert feed.close_threads[0] != threading.get_ident()
 
     @pytest.mark.anyio
-    async def test_stream_closesSyncIteratorWithNoDefaultWorkerTokens(self):
+    async def test_stream_whenNoDefaultWorkerTokens_thenClosesSyncIterator(self):
         limiter = anyio.to_thread.current_default_thread_limiter()
         old_total = limiter.total_tokens
         limiter.total_tokens = 1

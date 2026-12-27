@@ -13,7 +13,7 @@ flowchart TD
     HEAD -- "yes (#218)" --> H1["start + empty body<br/>send_timeout applies,<br/>no stream, no tasks"] --> BG
     HEAD -- no --> TG["race group:<br/>race of the response tasks"]
     TG -. "http.disconnect: started<br/>in the outer group" .-> CH["close handler<br/>shielded, bounded by<br/>close_handler_timeout"]
-    TG -- "exits, however the stream ended" --> CLOSE["finally: _close_body_iterator()<br/>shielded, bounded by cleanup_timeout<br/>(#245, #234)"]
+    TG -- "exits, however the stream ended" --> CLOSE["finally: _close_body_iterator()<br/>shielded, bounded by cleanup_timeout<br/>(#245, #234),<br/>then a sync source's close()<br/>shielded, no timeout (#253)"]
     CLOSE --> JOIN["outer group exits:<br/>waits for the close handler"]
     CH -.-> JOIN
     JOIN --> ERR{"exception or<br/>outside cancellation?"}
@@ -278,7 +278,7 @@ before steps 2 and 3. Each step states what bounds it.
 
 | Step | Runs when | Bounded by |
 |---|---|---|
-| 1. close the body iterator | always | `cleanup_timeout`, shielded |
+| 1. close the body iterator | always | `aclose()`: `cleanup_timeout`; a sync source's `close()`: nothing; both shielded |
 | wait for the close handler | a disconnect with a handler | `close_handler_timeout`, shielded |
 | 2. owed closing frame | no exception, see the conditions below | `send_timeout` |
 | 3. background task | no exception | nothing |
