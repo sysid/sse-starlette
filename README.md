@@ -88,6 +88,10 @@ event = ServerSentEvent(
 )
 ```
 
+`id` and `event` must not contain line breaks, and `id` must not contain NUL: creating such an event
+raises `ValueError`. If you yield a `dict`, the event is created inside the stream, so the error ends
+the stream. Check these values first if they come from a request.
+
 ### JSONServerSentEvent
 
 For an easy way to send json data as SSE events:
@@ -96,11 +100,83 @@ For an easy way to send json data as SSE events:
 from sse_starlette import JSONServerSentEvent
 
 event = JSONServerSentEvent(
-    data={"field":"value"}, # Anything serializable with json.dumps
+    data={"field":"value"}, # Anything serializable with json.dumps, and Pydantic v2 models
 )
 ```
 
+Pydantic models are encoded with their aliases, also inside dicts, lists and tuples.
+
 ## Advanced Usage
+
+### Typed Events with FastAPI
+
+Return the response from the endpoint, and set `response_class` so that FastAPI documents the route as
+`text/event-stream`:
+
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel
+from sse_starlette import EventSourceResponse, JSONServerSentEvent
+
+class Item(BaseModel):
+    name: str
+    price: float
+
+# Optional: documents the events. "model" adds Item to the schemas, "itemSchema" describes one event.
+item_events = {
+    200: {
+        "model": Item,
+        "content": {
+            "text/event-stream": {
+                "itemSchema": {
+                    "type": "object",
+                    "required": ["data"],
+                    "properties": {
+                        "data": {
+                            "type": "string",
+                            "contentMediaType": "application/json",
+                            "contentSchema": {"$ref": "#/components/schemas/Item"},
+                        },
+                        "event": {"type": "string"},
+                        "id": {"type": "string"},
+                        "retry": {"type": "integer", "minimum": 0},
+                    },
+                }
+            }
+        },
+    }
+}
+
+app = FastAPI()
+
+async def stream_items():
+    yield JSONServerSentEvent(Item(name="lamp", price=19.5), event="item")
+
+@app.get("/items", response_class=EventSourceResponse, responses=item_events)
+async def items():
+    return EventSourceResponse(stream_items(), send_timeout=30)
+```
+
+If `Item` is also a request body and its input and output schemas differ, for example because a field
+has a default, FastAPI names them `Item-Input` and `Item-Output`. Refer to `Item-Output` then.
+
+For a simple stream, the endpoint can be the generator itself:
+
+```python
+@app.get("/simple", response_class=EventSourceResponse)
+async def simple():
+    yield JSONServerSentEvent(Item(name="lamp", price=19.5))
+```
+
+This shorthand has limits:
+
+- It needs FastAPI 0.134.0 or later.
+- Options such as `ping` and `send_timeout` keep their defaults, unless you subclass
+  `EventSourceResponse`.
+- If the stream is cut short, the response may end before the generator's `finally` has run, and
+  `cleanup_timeout` does not cover it.
+- Wrap models in `JSONServerSentEvent`. A model that is yielded directly is sent as its `str()`.
+- A yielded `dict` holds event fields. In FastAPI's own SSE support it is the JSON payload.
 
 ### Custom Ping Configuration
 
