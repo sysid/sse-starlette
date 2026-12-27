@@ -11,7 +11,9 @@ Setup/teardown handled by conftest.reset_shutdown_state fixture.
 """
 
 import asyncio
+import gc
 import threading
+import weakref
 from typing import List
 
 import pytest
@@ -70,6 +72,54 @@ class TestMultiLoopSafety:
         assert len(set(id(t) for t in poll_tasks)) == 3, (
             "Poll tasks should be unique per thread"
         )
+
+    async def test_pollTask_whenManyStreamsWait_thenHoldsOneCallback(self, poll_tasks):
+        """
+        A callback per stream makes a mass disconnect quadratic: a task scans its whole
+        callback list whenever one is removed.
+        """
+        waiting = [
+            asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            for _ in range(50)
+        ]
+        await asyncio.sleep(0.05)
+
+        callbacks = len(poll_tasks[0]._callbacks or [])
+
+        for task in waiting:
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        assert callbacks <= 1, f"{callbacks} callbacks for {len(waiting)} streams"
+
+    async def test_pollTask_whenCancelledByOtherCode_thenAllStreamsEnd(
+        self, poll_tasks
+    ):
+        waiting = [
+            asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            for _ in range(3)
+        ]
+        await asyncio.sleep(0.05)
+
+        poll_tasks[0].cancel()
+
+        _, pending = await asyncio.wait(waiting, timeout=0.2)
+        for task in pending:
+            task.cancel()
+        assert not pending, f"{len(pending)} streams still wait for a dead poll task"
+
+    def test_closedLoop_whenStreamsStillWaited_thenIsNotKeptInMemory(self):
+        async def leave_streams_open():
+            for _ in range(3):
+                asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            await asyncio.sleep(0.05)
+
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(leave_streams_open())
+        loop.close()
+        ref = weakref.ref(loop)
+        del loop
+        gc.collect()
+        assert ref() is None
 
 
 class TestIssue149HandleExitSignaling:

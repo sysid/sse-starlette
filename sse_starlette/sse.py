@@ -114,12 +114,37 @@ async def _poll_for_shutdown() -> None:
         await anyio.sleep(0.5)
 
 
-# The one poll task of each event loop (Issue #152). Keyed by loop because a task belongs
+class _Watcher:
+    """The one poll task of an event loop, and the streams that wait for it."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.waiters: set[anyio.Event] = set()
+        self.task = loop.create_task(_poll_for_shutdown())
+        # Not a `finally` in the task: a task cancelled before its first step skips it.
+        # The callback also keeps the watcher alive as long as the task runs.
+        self.task.add_done_callback(self._wake_all)
+
+    def _wake_all(self, _: asyncio.Task[None]) -> None:
+        for event in self.waiters:
+            event.set()
+
+    async def wait(self) -> None:
+        # Not `asyncio.wait({self.task})`: it adds a callback to the task per stream, and
+        # removing one scans them all, so a mass disconnect would take quadratic time.
+        event = anyio.Event()
+        self.waiters.add(event)
+        try:
+            await event.wait()
+        finally:
+            self.waiters.discard(event)
+
+
+# The watcher of each event loop (Issue #152). Keyed by loop because a task belongs
 # to its loop: never await a task of another loop (Issue #140).
 # Both references are weak: the task refers to its loop, so a strong one would keep the
 # key alive, and a closed loop would never be freed.
 _watchers: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, weakref.ref[asyncio.Task[None]]
+    asyncio.AbstractEventLoop, weakref.ref[_Watcher]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -585,12 +610,11 @@ class EventSourceResponse(Response):
             return
 
         ref = _watchers.get(loop)
-        task = ref() if ref is not None else None
-        if task is None or task.done():
-            task = loop.create_task(_poll_for_shutdown())
-            _watchers[loop] = weakref.ref(task)
-        # Not `await task`: cancelling one stream would cancel the task for all others
-        await asyncio.wait({task})
+        watcher = ref() if ref is not None else None
+        if watcher is None or watcher.task.done():
+            watcher = _Watcher(loop)
+            _watchers[loop] = weakref.ref(watcher)
+        await watcher.wait()
 
     async def _listen_for_exit_signal_with_grace(self) -> None:
         """Wait for shutdown signal, then optionally give generator a grace period.

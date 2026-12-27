@@ -466,7 +466,7 @@ sequenceDiagram
     participant C as ASGI server
     U->>U: SIGTERM, patched handle_exit sets AppStatus.should_exit
     W->>W: polls every 0.5s, sees should_exit
-    W->>X: finishes, asyncio.wait() returns in every stream
+    W->>X: finishes, sets the event of every stream
     Note over X: shutdown_event.set() if given, grace period 0
     X->>T: returns, cancel_on_finish cancels siblings
     T-->>S: CancelledError while waiting in anext
@@ -694,13 +694,15 @@ flowchart TD
 ```
 
 - The first response on a loop starts the poll task, and all responses of the loop wait for it
-  (#152). They use `asyncio.wait({task})`, not `await task`: a cancelled response would otherwise
-  cancel the task for all others.
-- `_watchers` maps each loop to its poll task. The key is the loop, not the thread, because a task
-  belongs to its loop (#140). A loop closed without cancelling its tasks therefore cannot affect the
-  next loop on the same thread.
+  (#152). Each waits on its own event in `_Watcher.waiters`, and one done callback of the task sets
+  them all. They do not use `await task`: a cancelled response would cancel the task for all others.
+  Nor `asyncio.wait({task})`: it adds a callback to the task per response, and removing one scans
+  them all, so many clients disconnecting at once would block the loop for quadratic time.
+- `_watchers` maps each loop to its `_Watcher`, which holds the poll task. The key is the loop, not
+  the thread, because a task belongs to its loop (#140). A loop closed without cancelling its tasks
+  therefore cannot affect the next loop on the same thread.
 - Both references in `_watchers` are weak. The task refers to its loop, so a strong reference to the
-  task would keep the closed loop in memory.
+  watcher would keep the closed loop in memory.
 - `_listen_for_exit_signal` returns at once if shutdown is already requested. The poll task may be
   asleep at that moment, and a new stream must not stay open until its next poll.
 - If other code cancels the poll task, all streams of that loop end.
