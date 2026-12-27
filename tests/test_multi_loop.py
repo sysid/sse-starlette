@@ -1,22 +1,75 @@
 """
-Tests for handle_exit() and the automatic drain switch.
+Tests for multi-loop and thread safety scenarios.
 
+- Issue #140: Multi-loop safety (one poll task per event loop)
 - Issue #149: handle_exit cannot signal context-local events (FIXED via polling)
+- Issue #152: Watcher task leak (FIXED by sharing the poll task of the loop)
 
-Streams on several loops and threads (Issues #140, #152) are covered in
-test_shutdown_detection.py.
+Whole streams on several loops and threads are covered in test_shutdown_detection.py.
 
 Setup/teardown handled by conftest.reset_shutdown_state fixture.
 """
 
 import asyncio
+import threading
+from typing import List
 
 import pytest
 
+import sse_starlette.sse as sse_module
 from sse_starlette.sse import (
     AppStatus,
     EventSourceResponse,
 )
+
+
+@pytest.fixture
+def poll_tasks(monkeypatch):
+    """Record every poll task that starts. The real polling still runs."""
+    started: List = []
+    poll_for_shutdown = sse_module._poll_for_shutdown
+
+    async def recording_poll():
+        started.append(asyncio.current_task())
+        await poll_for_shutdown()
+
+    monkeypatch.setattr(sse_module, "_poll_for_shutdown", recording_poll)
+    return started
+
+
+class TestMultiLoopSafety:
+    """Test suite for multi-loop and thread safety."""
+
+    def test_thread_isolation(self, poll_tasks):
+        """Test that the poll task is isolated between different threads."""
+        errors: List = []
+
+        async def wait_briefly():
+            waiting = asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            await asyncio.sleep(0.05)
+            waiting.cancel()
+
+        def run_in_thread():
+            """Wait for shutdown in a new thread with its own event loop."""
+            try:
+                asyncio.run(wait_briefly())
+            except Exception as e:
+                errors.append(e)
+
+        threads = []
+        for _ in range(3):
+            thread = threading.Thread(target=run_in_thread)
+            threads.append(thread)
+            thread.start()
+
+        for thread in threads:
+            thread.join()
+
+        assert not errors, f"Errors occurred: {errors}"
+        assert len(poll_tasks) == 3
+        assert len(set(id(t) for t in poll_tasks)) == 3, (
+            "Poll tasks should be unique per thread"
+        )
 
 
 class TestIssue149HandleExitSignaling:
@@ -122,6 +175,23 @@ class TestIssue149HandleExitSignaling:
         finally:
             AppStatus.enable_automatic_graceful_drain = original_drain
             AppStatus.original_handler = original_handler
+
+    async def test_all_tasks_share_same_shutdown_state(self, poll_tasks):
+        """
+        Verify that all tasks created with asyncio.create_task() on the same event
+        loop share the same poll task.
+        """
+        tasks = [
+            asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
+            for _ in range(3)
+        ]
+        await asyncio.sleep(0.05)
+        assert not any(task.done() for task in tasks)
+
+        unique_ids = set(id(t) for t in poll_tasks)
+        assert len(unique_ids) == 1, (
+            f"Expected all tasks to share one poll task, but found {len(unique_ids)}."
+        )
 
 
 class TestUvicornIntrospection:
