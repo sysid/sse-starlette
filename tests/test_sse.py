@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import math
+import threading
 from functools import partial
 
 import anyio
@@ -426,6 +427,149 @@ class TestEventSourceResponse:
         finally:
             send_channel.close()
             receive_channel.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("wrap_iterable", [False, True])
+    @pytest.mark.parametrize("cleanup_timeout", [None, 0])
+    async def test_stream_whenSyncWriteFails_thenClosesProducer(
+        self, wrap_iterable, cleanup_timeout
+    ):
+        cleanup = []
+
+        def event_publisher():
+            try:
+                yield {"data": "first"}
+            finally:
+                cleanup.append("closed")
+
+        class EventFeed:
+            publisher = None
+
+            def __iter__(self):
+                self.publisher = event_publisher()
+                return self.publisher
+
+        feed = EventFeed()
+        content = feed if wrap_iterable else iter(feed)
+        response = EventSourceResponse(content, ping=0, cleanup_timeout=cleanup_timeout)
+        write_error = OSError("application write failed")
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                raise write_error
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        try:
+            with anyio.fail_after(1), pytest.raises(OSError) as exc:
+                await response(
+                    {"type": "http", "method": "GET", "headers": []}, receive, send
+                )
+
+            assert exc.value is write_error
+            assert cleanup == ["closed"]
+        finally:
+            if feed.publisher is not None:
+                feed.publisher.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("headers_fail", [False, True])
+    async def test_stream_closesSyncIterableItselfEvenBeforeIteration(
+        self, headers_fail
+    ):
+        class Feed:
+            def __init__(self):
+                self.iterations = 0
+                self.close_threads = []
+
+            def __iter__(self):
+                self.iterations += 1
+                return (item for item in ["first"])
+
+            def close(self):
+                self.close_threads.append(threading.get_ident())
+
+        feed = Feed()
+        response = EventSourceResponse(feed, ping=0)
+        error = OSError("headers not sent")
+
+        async def send(message):
+            if headers_fail and message["type"] == "http.response.start":
+                raise error
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        scope = {"type": "http", "method": "GET", "headers": []}
+        with anyio.fail_after(1):
+            if headers_fail:
+                with pytest.raises(OSError) as exc:
+                    await response(scope, receive, send)
+                assert exc.value is error
+            else:
+                await response(scope, receive, send)
+
+        assert feed.iterations == int(not headers_fail)
+        assert len(feed.close_threads) == 1
+        assert feed.close_threads[0] != threading.get_ident()
+
+    @pytest.mark.anyio
+    async def test_stream_closesSyncIteratorWithNoDefaultWorkerTokens(self):
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        old_total = limiter.total_tokens
+        limiter.total_tokens = 1
+        borrower = object()
+        held = False
+        cleanup = []
+        error = OSError("body not sent")
+
+        def producer():
+            try:
+                yield "first"
+            finally:
+                cleanup.append(threading.get_ident())
+
+        content = producer()
+        response = EventSourceResponse(content, ping=0, cleanup_timeout=0.05)
+
+        async def send(message):
+            nonlocal held
+            if message["type"] == "http.response.body":
+                # Iteration used the shared pool. Occupy its only token before cleanup.
+                limiter.acquire_on_behalf_of_nowait(borrower)
+                held = True
+                raise error
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        async def release_if_stuck():
+            # A shielded implementation that waits on the shared limiter must
+            # fail the assertion rather than hang the whole suite.
+            nonlocal held
+            await anyio.sleep(1)
+            if held:
+                limiter.release_on_behalf_of(borrower)
+                held = False
+
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(release_if_stuck)
+                with pytest.raises(OSError) as exc:
+                    await response(
+                        {"type": "http", "method": "GET", "headers": []}, receive, send
+                    )
+                group.cancel_scope.cancel()
+            assert exc.value is error
+            assert held
+            assert len(cleanup) == 1
+            assert cleanup[0] != threading.get_ident()
+        finally:
+            if held:
+                limiter.release_on_behalf_of(borrower)
+            limiter.total_tokens = old_total
+            content.close()
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("failure", ["send", "encoding"])

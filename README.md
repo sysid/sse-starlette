@@ -261,13 +261,18 @@ async def graceful_stream(request):
 timeout (e.g. uvicorn's `--timeout-graceful-shutdown`), otherwise the process is killed before the
 grace period expires.
 
-After the stream ends, the response also awaits the body iterator's `aclose()`, for up to
+After an async stream ends, the response awaits the body iterator's `aclose()` for up to
 `cleanup_timeout`. A finished async generator or a memory stream closes at once, but a class-based
 iterable whose `aclose()` does network I/O can take that long. Open responses close concurrently,
 so budget `shutdown_grace_period + cleanup_timeout` within the server's graceful shutdown timeout,
 or lower `cleanup_timeout`. A `client_close_handler_callable` that is still running when shutdown
 begins has its own deadline, `close_handler_timeout`. It runs beside the iterator close, so budget
 the longer of the two, not their sum.
+
+For synchronous streams, the response calls the iterable's own `close()` if present, otherwise
+the iterator's `close()`, even on a normal end of stream. It runs in a worker thread that cannot
+be cancelled: `cleanup_timeout` does not bound this call. Give blocking I/O inside `close()` its
+own timeout and include it in the server's shutdown budget.
 
 Without `shutdown_event` (the default), behavior is identical to previous versions: immediate
 cancellation on server shutdown.
@@ -287,7 +292,7 @@ cancellation on server shutdown.
 | `client_close_handler_callable` | `Callable` | `None` | Async callback awaited with the `http.disconnect` message as soon as it arrives. The stream is cancelled first and torn down beside the handler; neither waits for the other. The handler runs to completion: only `close_handler_timeout` cuts it short, not shutdown and not the server cancelling the request. See [Close handler](#close-handler) |
 | `shutdown_event` | `anyio.Event` | `None` | Event set by library on server shutdown |
 | `shutdown_grace_period` | `float` | `0` | Seconds to wait after setting `shutdown_event` before force-cancel |
-| `cleanup_timeout` | `float` | `30.0` | Seconds to wait for the body iterator's `aclose()`, which runs once the stream has ended for any reason, then cancel it and log a warning (`None` = no limit). Cannot stop a nested shield or a blocking call |
+| `cleanup_timeout` | `float` | `30.0` | Seconds to wait for the body iterator's `aclose()`, which runs once the stream has ended for any reason, then cancel it and log a warning (`None` = no limit). Cannot stop a nested shield or a blocking call; does not limit a synchronous stream's worker-thread `close()` |
 | `close_handler_timeout` | `float` | `5.0` | Seconds to wait for `client_close_handler_callable`, then cancel it and log a warning (`None` = no limit) |
 
 ### Client Disconnection

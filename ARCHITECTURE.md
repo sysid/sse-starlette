@@ -310,11 +310,15 @@ What gets closed:
 - Otherwise the iterator the stream entered. When `__aiter__()` returns a separate object, only
   that object holds the running generator. That is why `_stream_response` iterates it with
   `anext()`: `async for` would call `__aiter__()` a second time.
+- For synchronous content, closing Starlette's async wrapper does not close its source. After
+  wrapper cleanup, the response calls the original iterable's `close()` or, if absent, the
+  lazily entered iterator's `close()`. This includes successful streams and, for an iterable
+  with its own `close()`, even a failed header send before iteration began.
 - A receive stream passed as content is closed when the stream ends. To reuse one across
   responses, pass `receive_channel.clone()` (README).
 
 How it is bounded:
-- The close runs in a shielded cancel scope, so asynchronous cleanup can still finish when the
+- The async close runs in a shielded cancel scope, so asynchronous cleanup can still finish when the
   response is already cancelled.
 - Nothing outside a shield can cancel it, so it has its own deadline, `cleanup_timeout`
   (default 30s, `None` = unbounded, #217). On expiry the cleanup is cancelled and a warning is
@@ -323,13 +327,16 @@ How it is bounded:
   short.
 - The deadline reaches only cleanup that can be cancelled. A nested shield or a blocking call in
   a generator's `finally` can still hang.
-- If `aclose()` raises an `Exception`, it is logged and the original exception propagates, so a
+- A synchronous `close()` runs shielded in a worker with its own capacity limiter, outside
+  `cleanup_timeout`. A full shared pool cannot prevent it from starting, but a close that never
+  returns holds the response open. Give its blocking I/O a separate timeout.
+- If `aclose()` or `close()` raises an `Exception`, it is logged and the original exception propagates, so a
   cleanup failure never hides the original failure.
 
 Cost: disconnect and shutdown each wait up to `cleanup_timeout` for an `aclose()` that does slow
 I/O. A finished generator or a memory stream closes at once, so the wait comes from class-based
 iterables or from a generator suspended at `yield` whose `finally` does slow I/O. Open responses
-close concurrently, so the shutdown budget is `shutdown_grace_period + cleanup_timeout` in total,
+close concurrently, so the async shutdown budget is `shutdown_grace_period + cleanup_timeout` in total,
 not per response. A response whose client has just disconnected also waits for its close handler,
 up to `close_handler_timeout`. The handler runs beside the close, so that response takes the
 longer of the two, not their sum. The budget should fit within the server's graceful shutdown

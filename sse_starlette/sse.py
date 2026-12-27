@@ -47,6 +47,7 @@ from typing import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     Iterator,
     Mapping,
     Optional,
@@ -240,16 +241,42 @@ except ImportError:
     )
 
 Content = Union[str, bytes, dict, ServerSentEvent, Any]
-SyncContentStream = Iterator[Content]
+SyncContentStream = Iterable[Content]
 AsyncContentStream = AsyncIterable[Content]
 ContentStream = Union[AsyncContentStream, SyncContentStream]
+
+
+class _SyncContentAdapter:
+    """Keep the iterator that Starlette's thread-pool adapter consumes."""
+
+    def __init__(self, content: SyncContentStream) -> None:
+        self._content = content
+        self._iterator: Optional[Iterator[Content]] = None
+
+    def __iter__(self) -> Iterator[Content]:
+        self._iterator = iter(self._content)
+        return self._iterator
+
+    async def close_iterator(self) -> None:
+        close = getattr(self._content, "close", None) or getattr(
+            self._iterator, "close", None
+        )
+        if close is not None:
+            # Cleanup must start even when every regular worker is occupied by next().
+            with anyio.CancelScope(shield=True):
+                try:
+                    await anyio.to_thread.run_sync(
+                        close, limiter=anyio.CapacityLimiter(1)
+                    )
+                except Exception:
+                    logger.exception("Error closing sync iterator")
 
 
 class EventSourceResponse(Response):
     """Streaming response implementing the SSE (Server-Sent Events) specification.
 
     Args:
-        content: Async iterable or sync iterator yielding SSE event data.
+        content: Async or synchronous iterable yielding SSE event data.
         status_code: HTTP status code. Default: 200.
         headers: Additional HTTP headers.
         media_type: Response media type. Default: "text/event-stream".
@@ -283,7 +310,10 @@ class EventSourceResponse(Response):
             is bounded: a nested shield or a blocking call can still hang.
             Disconnect and shutdown wait for it too, so ``shutdown_grace_period`` plus
             ``cleanup_timeout`` should fit within the server's graceful shutdown
-            timeout. Default: ``DEFAULT_CLEANUP_TIMEOUT``.
+            timeout. A synchronous iterable's or iterator's ``close()`` runs in a
+            worker after every stream, including a successful one. This timeout does
+            not limit it; give any blocking I/O in ``close()`` its own timeout.
+            Default: ``DEFAULT_CLEANUP_TIMEOUT``.
         close_handler_timeout: Seconds to wait for
             ``client_close_handler_callable``. On expiry the handler is cancelled and
             a warning is logged. Must be >= 0; ``None`` means no limit. The handler
@@ -323,11 +353,13 @@ class EventSourceResponse(Response):
             raise ValueError(f"sep must be one of: \\r\\n, \\r, \\n, got: {sep}")
         self.sep = sep or self.DEFAULT_SEPARATOR
 
-        # If content is sync, wrap it for async iteration
+        # If content is sync, wrap it for async iteration.
+        self._sync_content: Optional[_SyncContentAdapter] = None
         if isinstance(content, AsyncIterable):
             self.body_iterator = content
         else:
-            self.body_iterator = iterate_in_threadpool(content)
+            self._sync_content = _SyncContentAdapter(content)
+            self.body_iterator = iterate_in_threadpool(self._sync_content)
 
         self.status_code = status_code
         self.media_type = self.media_type if media_type is None else media_type
@@ -797,7 +829,12 @@ class EventSourceResponse(Response):
                                 cancel_on_finish, listen_for_disconnect
                             )
                     finally:
-                        await self._close_body_iterator()
+                        try:
+                            await self._close_body_iterator()
+                        finally:
+                            # Closing Starlette's async adapter does not close its source.
+                            if self._sync_content is not None:
+                                await self._sync_content.close_iterator()
 
         # The exit signal cancels _stream_response while it waits for the next event,
         # before it sends the closing body. Without one the ASGI server sees a started
