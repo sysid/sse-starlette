@@ -47,6 +47,7 @@ or an in-process HTTP client. Where the behaviour depends on uvicorn, a test sta
 | `test_shutdown_detection.py` | Open streams end on shutdown: many streams, loops and threads |
 | `test_shutdown_uvicorn.py` | The same with a real uvicorn server, stopped by its flag and by SIGTERM |
 | `test_multi_loop.py` | One poll task per event loop and thread, `handle_exit()`, the switch for automatic draining |
+| `test_fastapi.py` | The FastAPI usage in the README, against the real FastAPI: payloads and OpenAPI |
 | `test_broadcasting_example.py`, `test_connection_limit_example.py` | Two of the programs in `examples/` |
 | `test_issue{N}.py` | One file per fixed issue, named after its number |
 
