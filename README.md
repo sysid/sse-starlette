@@ -56,7 +56,7 @@ app = Starlette(routes=[Route("/events", sse_endpoint)])
 For a detailed look at the internal task coordination, shutdown detection, and cancellation
 flows, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
-### When to choose over built-in FastAPI SSE
+### When to choose:
 
 | | sse-starlette 5 | FastAPI built-in |
 |---|---|---|
@@ -140,10 +140,6 @@ JSONServerSentEvent({"orders": [order]})  # data: {"orders":[{"createdAt":"2026-
 
 - Models are encoded with `model_dump(mode="json", by_alias=True)`. For other options, pass your own
   JSON: `ServerSentEvent(order.model_dump_json(by_alias=True, exclude_none=True))`.
-- Outside a model, types that `json` does not support, such as `date` or `UUID`, still raise
-  `TypeError`.
-- Infinite and NaN floats raise `ValueError`, also in the `float` fields of a model. In model fields
-  without a precise type, such as `Any` or `dict`, Pydantic turns them into `null` without an error.
 - Pydantic v1 models are not supported and raise `TypeError`.
 
 ## Advanced Usage
@@ -199,13 +195,6 @@ async def items():
 Notes on the event schema:
 
 - Describe events with `itemSchema`, not with `schema`, which stands for the stream as a whole.
-  FastAPI documents that as a string, so a model there, or in `"model"`, contradicts it.
-- `itemSchema` comes from OpenAPI 3.2, but FastAPI marks its documents as 3.1.0. Tools that do not
-  know the keyword may ignore it.
-- `model_json_schema()` works here only for a model that contains no other models or enums: their
-  `#/$defs/...` references do not resolve inside an OpenAPI document. If another route returns such a
-  model, refer to it with `{"$ref": "#/components/schemas/Item"}`. If it is also a request body and its
-  input and output schemas differ, for example because a field has a default, the name is `Item-Output`.
 
 FastAPI documents every `"model"` in `responses` with the media type of the `response_class`. Since
 5.0.0 that is `text/event-stream`, also for error responses, although `HTTPException` sends JSON.
@@ -236,15 +225,6 @@ async def simple():
     yield JSONServerSentEvent(Item(name="lamp", price=19.5))
 ```
 
-This shorthand has limits:
-
-- It needs FastAPI 0.134.0 or later.
-- Options such as `ping` and `send_timeout` keep their defaults, unless you subclass
-  `EventSourceResponse`.
-- If the stream is cut short, the response may end before the generator's `finally` has run, and
-  `cleanup_timeout` does not cover it.
-- Wrap models in `JSONServerSentEvent`. A model that is yielded directly is sent as its `str()`.
-- A yielded `dict` holds event fields. In FastAPI's own SSE support it is the JSON payload.
 
 ### Custom Ping Configuration
 
