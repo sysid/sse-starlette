@@ -56,6 +56,24 @@ app = Starlette(routes=[Route("/events", sse_endpoint)])
 For a detailed look at the internal task coordination, shutdown detection, and cancellation
 flows, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+### When to choose over built-in FastAPI SSE
+
+| | sse-starlette 5 | FastAPI built-in |
+|---|---|---|
+| **Frameworks** | Starlette and FastAPI | FastAPI |
+| **Event sources** | Generators, iterables, memory channels | Generator endpoints |
+| **Typed data** | Encodes Pydantic v2 models, no validation | Validates and encodes by return type |
+| **OpenAPI event schema** | [Written by hand](#typed-events-with-fastapi) | Generated from the return type |
+| **Server shutdown (uvicorn)** | Ends open streams, optionally with a [farewell event](#cooperative-shutdown) | Waits for open streams, unless `--timeout-graceful-shutdown` cuts them off |
+| **Stalled client** | Optional `send_timeout` | No timeout of its own |
+| **Client disconnect** | Stops the stream; optional [close handler](#close-handler) | Stops the stream |
+| **Dependency** | Additional package | Included in FastAPI |
+
+**Choose FastAPI's built-in SSE** for validated payloads and a generated API schema with little code.
+
+**Choose sse-starlette** for endless or long-lived streams, for plain Starlette, or if you need control
+over shutdown, timeouts, pings or cleanup.
+
 ## Key Components
 
 ### EventSourceResponse
