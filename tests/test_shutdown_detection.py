@@ -181,6 +181,11 @@ def test_openStreams_whenEarlierLoopClosedUncleanly_thenStillEnd():
 
     first = asyncio.new_event_loop()
     first.run_until_complete(once())
+    # Closing the loop without cancelling its poll task is the case under test, so
+    # asyncio is right to log "Task was destroyed but it is pending!". Ignoring it is
+    # safe: the task holds no resources, and the assertion is about the next loop.
+    # Set after the run, so that errors during the run are still logged.
+    first.set_exception_handler(lambda *_: None)
     first.close()
     asyncio.run(serve())
 
@@ -250,6 +255,9 @@ def test_openStreams_whenThreadsRanManyShortLoops_thenAllEnd(
                 else:
                     loop = asyncio.new_event_loop()
                     loop.run_until_complete(serve_short_streams())
+                    # Abandons the poll task on purpose, see
+                    # test_openStreams_whenEarlierLoopClosedUncleanly_thenStillEnd.
+                    loop.set_exception_handler(lambda *_: None)
                     loop.close()
             asyncio.run(serve_until_shutdown())
         except BaseException as e:

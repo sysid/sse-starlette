@@ -115,6 +115,11 @@ class TestMultiLoopSafety:
 
         loop = asyncio.new_event_loop()
         loop.run_until_complete(leave_streams_open())
+        # Closing the loop with pending tasks is the case under test, so asyncio is right
+        # to log "Task was destroyed but it is pending!". Here the message even confirms
+        # what the test asserts: the tasks were freed and do not keep the loop alive.
+        # Set after the run, so that errors during the run are still logged.
+        loop.set_exception_handler(lambda *_: None)
         loop.close()
         ref = weakref.ref(loop)
         del loop
