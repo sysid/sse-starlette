@@ -42,6 +42,8 @@ bump-patch:  ## open a release PR for the next patch version
 	@$(MAKE) release-pr PART=patch
 
 .PHONY: release-pr
+# The PR description is the release notes GitHub would generate now, to show what is about to ship.
+# --fill alone leaves it empty, because the bump commit has no body.
 release-pr:
 	@test -n "$(PART)" || { echo "use make bump-major, bump-minor or bump-patch"; exit 1; }
 	@git diff --quiet HEAD || { echo "commit or stash your changes first"; exit 1; }
@@ -49,7 +51,9 @@ release-pr:
 	git switch -c "release/v$$(bump-my-version show --increment $(PART) new_version)"
 	bump-my-version bump --commit --no-tag $(PART)
 	git push -u origin HEAD
-	gh pr create --base main --fill
+	notes="$$(gh api "repos/{owner}/{repo}/releases/generate-notes" \
+		-f tag_name="v$$(cat VERSION)" -f target_commitish=main --jq .body)" && \
+	gh pr create --base main --fill --body "$$notes"
 
 .PHONY: release
 # Tag the merge commit of the release PR, not HEAD: another PR may have been merged after the
