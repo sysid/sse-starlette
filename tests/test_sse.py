@@ -941,6 +941,24 @@ class TestEventSourceResponse:
         header_name, header_value = content_type_headers[0]
         assert header_value == "text/event-stream; charset=utf-8"
 
+    def test_media_type_whenReadFromClass_thenIsEventStream(self):
+        """FastAPI documents a response_class with the media type of the class."""
+        assert EventSourceResponse.media_type == "text/event-stream"
+
+    @pytest.mark.parametrize(
+        "media_type, expected",
+        [
+            (None, "text/event-stream; charset=utf-8"),
+            ("text/x-custom", "text/x-custom; charset=utf-8"),
+        ],
+    )
+    def test_media_type_whenPassedToConstructor_thenOnlyStringOverridesClass(
+        self, media_type, expected
+    ):
+        response = EventSourceResponse([], media_type=media_type)
+
+        assert response.headers.get("content-type") == expected
+
     @pytest.mark.anyio
     async def test_ping_whenStartSendIsPending_thenHeadersPrecedeHeartbeats(
         self, monkeypatch

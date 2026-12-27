@@ -1,27 +1,13 @@
 import asyncio
 import importlib.util
 from pathlib import Path
-import sys
-import types
 
 import pytest
+from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def broadcasting_example(monkeypatch):
-    class FakeFastAPI:
-        def get(self, _path):
-            return lambda endpoint: endpoint
-
-        post = get
-
-    fastapi = types.ModuleType("fastapi")
-    fastapi.FastAPI = FakeFastAPI
-    pydantic = types.ModuleType("pydantic")
-    pydantic.BaseModel = object
-    monkeypatch.setitem(sys.modules, "fastapi", fastapi)
-    monkeypatch.setitem(sys.modules, "pydantic", pydantic)
-
+def broadcasting_example():
     example_path = Path(__file__).parents[1] / "examples" / "02_broadcasting.py"
     spec = importlib.util.spec_from_file_location("broadcasting_example", example_path)
     assert spec is not None and spec.loader is not None
@@ -66,6 +52,45 @@ async def test_broadcast_whenClientQueueFull_thenSlowClientEvictedAndPeerUnaffec
     second_event = await asyncio.wait_for(anext(healthy_stream), timeout=0.1)
     assert second_event.data == "second"
     assert broadcaster.client_count == 1
+
+
+async def test_broadcast_whenEventNameHasLineBreak_thenSenderFailsAndSubscriberUnaffected(
+    broadcasting_example,
+):
+    """One event goes to every queue: a bad one must fail before it gets there."""
+    broadcaster = broadcasting_example.MessageBroadcaster()
+    stream = broadcaster.create_stream(ConnectedRequest())
+    stream.__aiter__()
+
+    with pytest.raises(ValueError, match="event must not contain line breaks"):
+        await broadcaster.broadcast("bad", event="alert\ndata: injected")
+
+    await broadcaster.broadcast("good", event="alert")
+    received = await asyncio.wait_for(anext(stream), timeout=0.1)
+    assert received.encode() == b"event: alert\r\ndata: good\r\n\r\n"
+
+
+@pytest.mark.parametrize("event", ["a\n", "a\rb", "a\r\nb"])
+def test_send_whenEventNameHasLineBreak_thenRejectsRequest(broadcasting_example, event):
+    # With a subscriber, because broadcast() creates no event without one.
+    queue = broadcasting_example.broadcaster.add_client()
+    client = TestClient(broadcasting_example.app)
+
+    response = client.post("/send", json={"message": "x", "event": event})
+
+    assert response.status_code == 422
+    assert queue.empty()
+
+
+@pytest.mark.parametrize("body", [{"message": "x"}, {"message": "x", "event": "alert"}])
+def test_send_whenEventNameValidOrMissing_thenBroadcasts(broadcasting_example, body):
+    queue = broadcasting_example.broadcaster.add_client()
+    client = TestClient(broadcasting_example.app)
+
+    response = client.post("/send", json=body)
+
+    assert response.status_code == 200
+    assert queue.get_nowait().event == body.get("event")
 
 
 async def test_anext_whenCancelled_thenClientRemoved(broadcasting_example):
