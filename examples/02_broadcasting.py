@@ -198,7 +198,8 @@ class MessageBroadcaster:
         dropped. Either way it misses events; disconnecting makes the gap
         visible so the client can reconnect and resync. This example sends no
         event ids, so a real application should add ids and honor
-        Last-Event-ID to make that resync possible.
+        Last-Event-ID to make that resync possible. See 09_resume_report.py
+        for a small example using saved report milestones.
         """
         if not self._clients:
             return

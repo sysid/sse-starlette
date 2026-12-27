@@ -261,14 +261,18 @@ async def graceful_stream(request):
 timeout (e.g. uvicorn's `--timeout-graceful-shutdown`), otherwise the process is killed before the
 grace period expires.
 
-After the stream ends, the response also awaits the body iterator's `aclose()` (or calls a
-synchronous iterator's `close()` in the thread pool if it provides one), for up to
+After an async stream ends, the response awaits the body iterator's `aclose()` for up to
 `cleanup_timeout`. A finished async generator or a memory stream closes at once, but a class-based
 iterable whose `aclose()` does network I/O can take that long. Open responses close concurrently,
 so budget `shutdown_grace_period + cleanup_timeout` within the server's graceful shutdown timeout,
 or lower `cleanup_timeout`. A `client_close_handler_callable` that is still running when shutdown
 begins has its own deadline, `close_handler_timeout`. It runs beside the iterator close, so budget
 the longer of the two, not their sum.
+
+For synchronous streams, the response calls the iterable's own `close()` if present, otherwise
+the iterator's `close()`, even on a normal end of stream. It runs in a worker thread that cannot
+be cancelled: `cleanup_timeout` does not bound this call. Give blocking I/O inside `close()` its
+own timeout and include it in the server's shutdown budget.
 
 Without `shutdown_event` (the default), behavior is identical to previous versions: immediate
 cancellation on server shutdown.
@@ -282,13 +286,13 @@ cancellation on server shutdown.
 | `content` | `ContentStream` | Required | Async generator or iterable |
 | `ping` | `int` | 15 | Ping interval in seconds (`0` disables keep-alive pings) |
 | `sep` | `str` | `"\r\n"` | Line separator (`\r\n`, `\r`, `\n`) |
-| `send_timeout` | `float` | `None` | Send operation timeout in seconds; must be `> 0` (`None` = no limit) |
+| `send_timeout` | `float` | `None` | Timeout in seconds for each send of the headers, an event or a ping, including time spent in middleware; must be `> 0` (`None` = no limit) |
 | `headers` | `dict` | `None` | Additional HTTP headers |
 | `ping_message_factory` | `Callable` | `None` | Custom ping message creator |
 | `client_close_handler_callable` | `Callable` | `None` | Async callback awaited with the `http.disconnect` message as soon as it arrives. The stream is cancelled first and torn down beside the handler; neither waits for the other. The handler runs to completion: only `close_handler_timeout` cuts it short, not shutdown and not the server cancelling the request. See [Close handler](#close-handler) |
 | `shutdown_event` | `anyio.Event` | `None` | Event set by library on server shutdown |
 | `shutdown_grace_period` | `float` | `0` | Seconds to wait after setting `shutdown_event` before force-cancel |
-| `cleanup_timeout` | `float` | `30.0` | Seconds to wait for the body iterator's `aclose()`, which runs once the stream has ended for any reason, then cancel it and log a warning (`None` = no limit). Cannot stop a nested shield or a blocking call |
+| `cleanup_timeout` | `float` | `30.0` | Seconds to wait for the body iterator's `aclose()`, which runs once the stream has ended for any reason, then cancel it and log a warning (`None` = no limit). Cannot stop a nested shield or a blocking call; does not limit a synchronous stream's worker-thread `close()` |
 | `close_handler_timeout` | `float` | `5.0` | Seconds to wait for `client_close_handler_callable`, then cancel it and log a warning (`None` = no limit) |
 
 ### Client Disconnection
@@ -418,33 +422,11 @@ function createEventSource(url) {
 The `examples/` directory contains production-ready patterns:
 
 - **`01_basic_sse.py`**: Fundamental SSE concepts
-- **`02_message_broadcasting.py`**: Multi-client message distribution  
+- **`02_broadcasting.py`**: Multi-client message distribution
 - **`03_database_streaming.py`**: Thread-safe database integration
 - **`04_advanced_features.py`**: Custom protocols and error handling
 
-### Demonstrations Directory  
-
-The `examples/demonstrations/` directory provides educational scenarios:
-
-**Basic Patterns** (`basic_patterns/`):
-- Client disconnect detection and cleanup
-- Graceful server shutdown behavior
-
-**Production Scenarios** (`production_scenarios/`):
-- Load testing with concurrent clients
-- Network interruption handling
-
-**Advanced Patterns** (`advanced_patterns/`):
-- Memory channels vs generators
-- Error recovery and circuit breakers
-- Custom protocol development
-
-Run any demonstration:
-```bash
-python examples/demonstrations/basic_patterns/client_disconnect.py
-python examples/demonstrations/production_scenarios/load_simulations.py
-python examples/demonstrations/advanced_patterns/error_recovery.py
-```
+See [`examples/README.md`](examples/README.md) for the full list and how to run them.
 
 ## Troubleshooting
 
@@ -504,7 +486,7 @@ timeout server 60s
 
 ## Contributing
 
-See examples and demonstrations for implementation patterns. Run tests with:
+See [`examples/`](examples/README.md) for implementation patterns. Run tests with:
 
 ```bash
 make test-unit              # Unit tests only (default dev install)
@@ -524,6 +506,10 @@ the test fails. Update the budget in the same commit and explain the cost in the
 [TESTING.md](TESTING.md) describes all test layers, including how to compare the timings of a
 change with `main` (`make perf-compare`). What each release cost is recorded in
 [benchmarks/releases.md](benchmarks/releases.md).
+
+## Security
+
+Please report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
 
 <!-- Badges -->
 [pypi-image]: https://img.shields.io/pypi/v/sse-starlette.svg

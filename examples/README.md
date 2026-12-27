@@ -20,6 +20,7 @@ Runnable examples demonstrating sse-starlette features.
 | [06_send_timeout.py](06_send_timeout.py) | Frozen client detection via `send_timeout` | uvicorn |
 | [07_cooperative_shutdown.py](07_cooperative_shutdown.py) | Graceful shutdown with farewell events (v3.3.0) | uvicorn |
 | [08_connection_limit.py](08_connection_limit.py) | Limit concurrent streams, reject over-limit clients with 503 | uvicorn |
+| [09_resume_report.py](09_resume_report.py) | Resume a saved report with `Last-Event-ID` after a disconnect | uvicorn |
 
 ## Running
 
@@ -28,6 +29,14 @@ Each example declares its dependencies inline ([PEP 723](https://peps.python.org
 ```
 uv run examples/01_basic_sse.py
 ```
+
+This installs `sse-starlette` from PyPI. To run an example against your checkout instead:
+
+```
+uv run --extra examples python examples/01_basic_sse.py
+```
+
+Example 03 also needs `--extra examples-db`.
 
 Or install dependencies manually and run with Python directly:
 

@@ -16,3 +16,4 @@ __pycache__/
 venv
 .envrc
 benchmarks/.asv/
+sse-report-demo.sqlite3

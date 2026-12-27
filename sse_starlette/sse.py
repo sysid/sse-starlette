@@ -47,6 +47,7 @@ from typing import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     Iterator,
     Mapping,
     Optional,
@@ -56,7 +57,7 @@ from typing import (
 
 import anyio
 from starlette.background import BackgroundTask
-from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
+from starlette.concurrency import iterate_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send, Message
@@ -240,7 +241,7 @@ except ImportError:
     )
 
 Content = Union[str, bytes, dict, ServerSentEvent, Any]
-SyncContentStream = Iterator[Content]
+SyncContentStream = Iterable[Content]
 AsyncContentStream = AsyncIterable[Content]
 ContentStream = Union[AsyncContentStream, SyncContentStream]
 
@@ -257,16 +258,25 @@ class _SyncContentAdapter:
         return self._iterator
 
     async def close_iterator(self) -> None:
-        close = getattr(self._iterator, "close", None)
+        close = getattr(self._content, "close", None) or getattr(
+            self._iterator, "close", None
+        )
         if close is not None:
-            await run_in_threadpool(close)
+            # Cleanup must start even when every regular worker is occupied by next().
+            with anyio.CancelScope(shield=True):
+                try:
+                    await anyio.to_thread.run_sync(
+                        close, limiter=anyio.CapacityLimiter(1)
+                    )
+                except Exception:
+                    logger.exception("Error closing sync iterator")
 
 
 class EventSourceResponse(Response):
     """Streaming response implementing the SSE (Server-Sent Events) specification.
 
     Args:
-        content: Async iterable or sync iterator yielding SSE event data.
+        content: Async or synchronous iterable yielding SSE event data.
         status_code: HTTP status code. Default: 200.
         headers: Additional HTTP headers.
         media_type: Response media type. Default: "text/event-stream".
@@ -276,8 +286,9 @@ class EventSourceResponse(Response):
         sep: Line separator for SSE messages ("\\r\\n", "\\r", or "\\n").
         ping_message_factory: Callable returning custom ping ServerSentEvent.
         data_sender_callable: Async callable for push-based data sending.
-        send_timeout: Timeout in seconds for individual data or heartbeat sends.
-            Must be > 0; ``None`` means no limit.
+        send_timeout: Timeout in seconds for each send of the response headers, an
+            event or a heartbeat. Middleware that delays the headers counts against
+            it. Must be > 0; ``None`` means no limit.
         client_close_handler_callable: Async callback awaited with the
             ``http.disconnect`` message as soon as it arrives. The stream is
             cancelled first, so nothing more is pulled or sent, and the handler runs
@@ -299,7 +310,10 @@ class EventSourceResponse(Response):
             is bounded: a nested shield or a blocking call can still hang.
             Disconnect and shutdown wait for it too, so ``shutdown_grace_period`` plus
             ``cleanup_timeout`` should fit within the server's graceful shutdown
-            timeout. Default: ``DEFAULT_CLEANUP_TIMEOUT``.
+            timeout. A synchronous iterable's or iterator's ``close()`` runs in a
+            worker after every stream, including a successful one. This timeout does
+            not limit it; give any blocking I/O in ``close()`` its own timeout.
+            Default: ``DEFAULT_CLEANUP_TIMEOUT``.
         close_handler_timeout: Seconds to wait for
             ``client_close_handler_callable``. On expiry the handler is cancelled and
             a warning is logged. Must be >= 0; ``None`` means no limit. The handler
@@ -485,10 +499,6 @@ class EventSourceResponse(Response):
         with anyio.move_on_after(self._cleanup_timeout, shield=True) as cleanup_scope:
             try:
                 await aclose()
-                # Closing Starlette's async adapter does not close the sync
-                # iterator it was consuming.
-                if self._sync_content is not None:
-                    await self._sync_content.close_iterator()
             except Exception:
                 logger.exception("Error closing body iterator")
         # cancel_called, not cancelled_caught: a generator that swallows the
@@ -501,12 +511,15 @@ class EventSourceResponse(Response):
 
     async def _stream_response(self, send: Send) -> None:
         """Send out SSE data to the client as it becomes available in the iterator."""
-        await send(
+        # _ping sends nothing before the headers are out, so no heartbeat can time out
+        # on a peer that stalls here: this send needs the timeout itself.
+        await self._send_with_timeout(
+            send,
             {
                 "type": "http.response.start",
                 "status": self.status_code,
                 "headers": self.raw_headers,
-            }
+            },
         )
         self._response_started = True
 
@@ -816,7 +829,12 @@ class EventSourceResponse(Response):
                                 cancel_on_finish, listen_for_disconnect
                             )
                     finally:
-                        await self._close_body_iterator()
+                        try:
+                            await self._close_body_iterator()
+                        finally:
+                            # Closing Starlette's async adapter does not close its source.
+                            if self._sync_content is not None:
+                                await self._sync_content.close_iterator()
 
         # The exit signal cancels _stream_response while it waits for the next event,
         # before it sends the closing body. Without one the ASGI server sees a started

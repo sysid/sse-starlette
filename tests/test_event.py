@@ -173,3 +173,23 @@ def test_retry_whenBool_thenRaisesTypeError(retry):
     """bool is an int subclass, but 'retry: True' is not ASCII digits, so a client ignores it."""
     with pytest.raises(TypeError, match="retry argument must be int"):
         ServerSentEvent("foo", retry=retry).encode()
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\r\n"], ids=("LF", "CR", "CR+LF"))
+def test_encode_whenCommentHasLineBreak_thenEveryLineIsAComment(line_break):
+    """Without the colon, the second line would reach the client as a data field."""
+    event = ServerSentEvent(comment=f"note{line_break}data: forged")
+    assert event.encode() == b": note\r\n: data: forged\r\n\r\n"
+
+
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        ("", "data: \r\n\r\n"),
+        ("foo\n", "data: foo\r\ndata: \r\n\r\n"),
+        ("a\u2028b\nc", "data: a\u2028b\r\ndata: c\r\n\r\n"),
+    ],
+    ids=("empty", "trailing-break", "U+2028-is-no-break"),
+)
+def test_encode_whenDataAtLineBreakBoundary_thenLinesArePreserved(data, expected):
+    assert ServerSentEvent(data).encode() == expected.encode()

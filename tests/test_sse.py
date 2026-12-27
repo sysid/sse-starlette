@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import math
+import threading
 from functools import partial
 
 import anyio
@@ -10,6 +11,7 @@ from starlette.background import BackgroundTask
 from starlette.testclient import TestClient
 
 from sse_starlette.event import ServerSentEvent
+from sse_starlette.sse import AppStatus
 from sse_starlette.sse import EventSourceResponse
 from sse_starlette.sse import SendTimeoutError
 from tests.anyio_compat import collapse_excgroups
@@ -169,7 +171,8 @@ class TestEventSourceResponse:
     @pytest.mark.anyio
     async def test_send_whenTimeoutOccurs_thenRaisesSendTimeoutError(self):
         # Arrange
-        # Send timeout is set to 0.5s, but `send` will take 1s. Expect SendTimeoutError.
+        # Send timeout is set to 0.5s, but sending an event takes 1s. The headers go
+        # out at once: a generator that never started has no cleanup to run.
         cleanup_executed = False
 
         async def event_publisher():
@@ -180,8 +183,9 @@ class TestEventSourceResponse:
                 nonlocal cleanup_executed
                 cleanup_executed = True
 
-        async def mock_send(*args, **kwargs):
-            await anyio.sleep(1.0)
+        async def mock_send(message):
+            if message["type"] == "http.response.body":
+                await anyio.sleep(1.0)
 
         async def mock_receive():
             await anyio.lowlevel.checkpoint()
@@ -426,7 +430,10 @@ class TestEventSourceResponse:
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("wrap_iterable", [False, True])
-    async def test_stream_whenSyncWriteFails_thenClosesProducer(self, wrap_iterable):
+    @pytest.mark.parametrize("cleanup_timeout", [None, 0])
+    async def test_stream_whenSyncWriteFails_thenClosesProducer(
+        self, wrap_iterable, cleanup_timeout
+    ):
         cleanup = []
 
         def event_publisher():
@@ -444,7 +451,7 @@ class TestEventSourceResponse:
 
         feed = EventFeed()
         content = feed if wrap_iterable else iter(feed)
-        response = EventSourceResponse(content, ping=0)
+        response = EventSourceResponse(content, ping=0, cleanup_timeout=cleanup_timeout)
         write_error = OSError("application write failed")
 
         async def send(message):
@@ -465,6 +472,104 @@ class TestEventSourceResponse:
         finally:
             if feed.publisher is not None:
                 feed.publisher.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("headers_fail", [False, True])
+    async def test_stream_closesSyncIterableItselfEvenBeforeIteration(
+        self, headers_fail
+    ):
+        class Feed:
+            def __init__(self):
+                self.iterations = 0
+                self.close_threads = []
+
+            def __iter__(self):
+                self.iterations += 1
+                return (item for item in ["first"])
+
+            def close(self):
+                self.close_threads.append(threading.get_ident())
+
+        feed = Feed()
+        response = EventSourceResponse(feed, ping=0)
+        error = OSError("headers not sent")
+
+        async def send(message):
+            if headers_fail and message["type"] == "http.response.start":
+                raise error
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        scope = {"type": "http", "method": "GET", "headers": []}
+        with anyio.fail_after(1):
+            if headers_fail:
+                with pytest.raises(OSError) as exc:
+                    await response(scope, receive, send)
+                assert exc.value is error
+            else:
+                await response(scope, receive, send)
+
+        assert feed.iterations == int(not headers_fail)
+        assert len(feed.close_threads) == 1
+        assert feed.close_threads[0] != threading.get_ident()
+
+    @pytest.mark.anyio
+    async def test_stream_closesSyncIteratorWithNoDefaultWorkerTokens(self):
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        old_total = limiter.total_tokens
+        limiter.total_tokens = 1
+        borrower = object()
+        held = False
+        cleanup = []
+        error = OSError("body not sent")
+
+        def producer():
+            try:
+                yield "first"
+            finally:
+                cleanup.append(threading.get_ident())
+
+        content = producer()
+        response = EventSourceResponse(content, ping=0, cleanup_timeout=0.05)
+
+        async def send(message):
+            nonlocal held
+            if message["type"] == "http.response.body":
+                # Iteration used the shared pool. Occupy its only token before cleanup.
+                limiter.acquire_on_behalf_of_nowait(borrower)
+                held = True
+                raise error
+
+        async def receive():
+            await anyio.sleep_forever()
+
+        async def release_if_stuck():
+            # A shielded implementation that waits on the shared limiter must
+            # fail the assertion rather than hang the whole suite.
+            nonlocal held
+            await anyio.sleep(1)
+            if held:
+                limiter.release_on_behalf_of(borrower)
+                held = False
+
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(release_if_stuck)
+                with pytest.raises(OSError) as exc:
+                    await response(
+                        {"type": "http", "method": "GET", "headers": []}, receive, send
+                    )
+                group.cancel_scope.cancel()
+            assert exc.value is error
+            assert held
+            assert len(cleanup) == 1
+            assert cleanup[0] != threading.get_ident()
+        finally:
+            if held:
+                limiter.release_on_behalf_of(borrower)
+            limiter.total_tokens = old_total
+            content.close()
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("failure", ["send", "encoding"])
@@ -877,6 +982,76 @@ class TestEventSourceResponse:
         assert sent[0]["type"] == "http.response.start"
         assert sent[1]["body"].startswith(b": ping")
         assert sent[2]["body"] == b"data: token\r\n\r\n"
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("ending", ["disconnect", "shutdown"])
+    async def test_ping_whenStreamEndsDuringStartSend_thenSendsNothing(
+        self, monkeypatch, ending
+    ):
+        """Headers that never go out must not be followed by any body message."""
+        ping_interval = 10
+        ticks = 0
+        factory_calls = 0
+        disconnected = anyio.Event()
+        sent = []
+        real_sleep = anyio.sleep
+
+        async def tick(interval):
+            nonlocal ticks
+            if interval != ping_interval:
+                await real_sleep(interval)
+                return
+            ticks += 1
+            # Two heartbeats have come due while the start send is pending.
+            if ticks == 3:
+                if ending == "disconnect":
+                    disconnected.set()
+                else:
+                    AppStatus.should_exit = True
+                await anyio.sleep_forever()
+            await anyio.lowlevel.checkpoint()
+
+        def ping_message():
+            nonlocal factory_calls
+            factory_calls += 1
+            return ServerSentEvent(comment="ping")
+
+        async def receive():
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                await anyio.sleep_forever()
+            sent.append(message)
+
+        monkeypatch.setattr("sse_starlette.sse.anyio.sleep", tick)
+        response = EventSourceResponse(
+            iter(()), ping=ping_interval, ping_message_factory=ping_message
+        )
+        with anyio.fail_after(5):
+            await response({"type": "http", "method": "GET"}, receive, send)
+
+        assert ticks == 3
+        assert sent == []
+        assert factory_calls == 0
+
+    @pytest.mark.anyio
+    async def test_startSend_whenPeerStalls_thenRaisesSendTimeoutError(self):
+        """No heartbeat goes out before the headers, so none can time out for them."""
+
+        async def stalled_send(_message):
+            await anyio.sleep_forever()
+
+        response = EventSourceResponse(iter(()), send_timeout=0.05)
+
+        with anyio.fail_after(5):
+            with pytest.raises(SendTimeoutError):
+                await response(
+                    {"type": "http", "method": "GET"},
+                    anyio.sleep_forever,
+                    stalled_send,
+                )
 
     @pytest.mark.anyio
     async def test_ping_whenTimerTicks_thenSendsOneMessagePerTick(self, monkeypatch):
