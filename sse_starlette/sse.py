@@ -299,6 +299,9 @@ class EventSourceResponse(Response):
             the two, not for their sum. Default: ``DEFAULT_CLOSE_HANDLER_TIMEOUT``.
     """
 
+    # On the class, because FastAPI reads it there to document a response_class.
+    media_type = "text/event-stream"
+
     DEFAULT_PING_INTERVAL = 15
     DEFAULT_SEPARATOR = "\r\n"
     DEFAULT_CLEANUP_TIMEOUT = 30.0
