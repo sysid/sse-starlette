@@ -90,6 +90,44 @@ def test_json_server_sent_event(input, expected):
     assert JSONServerSentEvent(**input).encode() == expected
 
 
+class ModelWithAlias:
+    """Stands in for a Pydantic model, whose dump depends on mode and by_alias."""
+
+    def model_dump(self, *, mode="python", by_alias=False):
+        key = "createdAt" if by_alias else "created_at"
+        return {key: "2026-01-02" if mode == "json" else object()}
+
+
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        (ModelWithAlias(), b'data: {"createdAt":"2026-01-02"}\r\n\r\n'),
+        (
+            {"item": ModelWithAlias()},
+            b'data: {"item":{"createdAt":"2026-01-02"}}\r\n\r\n',
+        ),
+        ([ModelWithAlias()], b'data: [{"createdAt":"2026-01-02"}]\r\n\r\n'),
+        (
+            {"items": (1, ModelWithAlias())},
+            b'data: {"items":[1,{"createdAt":"2026-01-02"}]}\r\n\r\n',
+        ),
+    ],
+    ids=("payload", "in-dict", "in-list", "in-nested-tuple"),
+)
+def test_jsonServerSentEvent_whenDataContainsModel_thenEncodesItsJsonDumpWithAliases(
+    data, expected
+):
+    assert JSONServerSentEvent(data).encode() == expected
+
+
+@pytest.mark.parametrize("data", [object(), {"nested": object()}])
+def test_jsonServerSentEvent_whenDataNotSerializable_thenRaisesTypeError(data):
+    with pytest.raises(
+        TypeError, match="Object of type object is not JSON serializable"
+    ):
+        JSONServerSentEvent(data)
+
+
 @pytest.mark.parametrize(
     "input, expected",
     [

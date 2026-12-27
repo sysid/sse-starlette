@@ -71,9 +71,20 @@ class ServerSentEvent:
         return buffer.encode("utf-8")
 
 
+def _dump_model(obj: Any) -> Any:
+    # Duck-typed, so that Pydantic does not become a dependency.
+    model_dump = getattr(obj, "model_dump", None)
+    if model_dump is None:
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+    return model_dump(mode="json", by_alias=True)
+
+
 class JSONServerSentEvent(ServerSentEvent):
     """
     Helper class to format JSON data for Server-Sent Events (SSE).
+
+    Pydantic v2 models are encoded with their aliases, also inside dicts, lists and
+    tuples.
     """
 
     def __init__(
@@ -89,6 +100,7 @@ class JSONServerSentEvent(ServerSentEvent):
                 allow_nan=False,
                 indent=None,
                 separators=(",", ":"),
+                default=_dump_model,
             )
             if data is not None
             else None,
