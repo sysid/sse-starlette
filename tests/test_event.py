@@ -90,6 +90,37 @@ def test_json_server_sent_event(input, expected):
     assert JSONServerSentEvent(**input).encode() == expected
 
 
+@pytest.mark.parametrize("event_class", [ServerSentEvent, JSONServerSentEvent])
+@pytest.mark.parametrize("field", ["id", "event"])
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\r\n"], ids=("LF", "CR", "CR+LF"))
+def test_init_whenIdOrEventHasLineBreak_thenRaisesValueError(
+    event_class, field, line_break
+):
+    """The field cannot hold a line break (WHATWG HTML 9.2.5). Removing it would send
+    another value, for an id a wrong resume position."""
+    with pytest.raises(ValueError, match=f"{field} must not contain line breaks"):
+        event_class("foo", **{field: f"a{line_break}b"})
+
+
+def test_init_whenIdHasNul_thenRaisesValueError():
+    with pytest.raises(ValueError, match="id must not contain NUL"):
+        ServerSentEvent("foo", id="a\0b")
+
+
+@pytest.mark.parametrize("field", ["id", "event"])
+def test_encode_whenLineBreakAssignedAfterCreation_thenRaisesValueError(field):
+    event = ServerSentEvent("foo", id="1", event="update")
+    setattr(event, field, "a\ndata: injected")
+    with pytest.raises(ValueError, match=f"{field} must not contain line breaks"):
+        event.encode()
+
+
+@pytest.mark.parametrize("field", ["id", "event"])
+def test_ensure_bytes_whenDictHasLineBreakInIdOrEvent_thenRaisesValueError(field):
+    with pytest.raises(ValueError, match=f"{field} must not contain line breaks"):
+        ensure_bytes({"data": "foo", field: "a\nb"}, sep="\n")
+
+
 class ModelWithAlias:
     """Stands in for a Pydantic model, whose dump depends on mode and by_alias."""
 

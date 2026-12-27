@@ -27,6 +27,19 @@ class ServerSentEvent:
         self.retry = retry
         self.comment = comment
         self._sep = sep if sep is not None else self.DEFAULT_SEPARATOR
+        # Fail where the event is created: the same event may go to many streams, and
+        # an error in encode() would end all of them.
+        self._check_single_line_fields()
+
+    def _check_single_line_fields(self) -> None:
+        # Runs twice per event, so no loop over the two fields.
+        if self.id is not None:
+            if "\n" in self.id or "\r" in self.id:
+                raise ValueError("id must not contain line breaks")
+            if "\0" in self.id:
+                raise ValueError("id must not contain NUL")
+        if self.event is not None and ("\n" in self.event or "\r" in self.event):
+            raise ValueError("event must not contain line breaks")
 
     def _split_lines(self, text: str) -> list[str]:
         # Most text has no line break, and the regex is slow: skip it then.
@@ -35,6 +48,9 @@ class ServerSentEvent:
         return self._LINE_SEP_EXPR.split(text)
 
     def encode(self) -> bytes:
+        # Again, because the fields may have been assigned after creation.
+        self._check_single_line_fields()
+
         buffer = ""
         if self.comment is not None:
             line_sep = f"{self._sep}: "
@@ -43,14 +59,10 @@ class ServerSentEvent:
             )
 
         if self.id is not None:
-            if "\0" in self.id:
-                raise ValueError("event id must not contain NUL")
-            # Clean newlines in the event id
-            buffer += "id: " + self._LINE_SEP_EXPR.sub("", self.id) + self._sep
+            buffer += "id: " + self.id + self._sep
 
         if self.event is not None:
-            # Clean newlines in the event name
-            buffer += "event: " + self._LINE_SEP_EXPR.sub("", self.event) + self._sep
+            buffer += "event: " + self.event + self._sep
 
         if self.data is not None:
             # Break multi-line data into multiple data: lines

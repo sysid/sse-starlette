@@ -68,6 +68,22 @@ async def test_broadcast_whenClientQueueFull_thenSlowClientEvictedAndPeerUnaffec
     assert broadcaster.client_count == 1
 
 
+async def test_broadcast_whenEventNameHasLineBreak_thenSenderFailsAndSubscriberUnaffected(
+    broadcasting_example,
+):
+    """One event goes to every queue: a bad one must fail before it gets there."""
+    broadcaster = broadcasting_example.MessageBroadcaster()
+    stream = broadcaster.create_stream(ConnectedRequest())
+    stream.__aiter__()
+
+    with pytest.raises(ValueError, match="event must not contain line breaks"):
+        await broadcaster.broadcast("bad", event="alert\ndata: injected")
+
+    await broadcaster.broadcast("good", event="alert")
+    received = await asyncio.wait_for(anext(stream), timeout=0.1)
+    assert received.encode() == b"event: alert\r\ndata: good\r\n\r\n"
+
+
 async def test_anext_whenCancelled_thenClientRemoved(broadcasting_example):
     broadcaster = broadcasting_example.MessageBroadcaster()
     stream = broadcaster.create_stream(ConnectedRequest())
