@@ -33,9 +33,9 @@ being green.
 
 ## Behaviour tests and issue regressions
 
-They run without a server and without a socket. Most of them call the response as an ASGI
+Most of them run without a server and without a socket. They call the response as an ASGI
 application with stub `send` and `receive` functions; a few go through Starlette's `TestClient`
-or an in-process HTTP client.
+or an in-process HTTP client. Where the behaviour depends on uvicorn, a test starts a real server.
 
 | File | Covers |
 |---|---|
@@ -44,16 +44,18 @@ or an in-process HTTP client.
 | `test_response_completion.py` | The closing `more_body=False` message is sent unless the client is gone |
 | `test_client_close_handler.py` | The close handler runs to completion after a disconnect |
 | `test_streaming_parity.py` | Behaviour kept in step with Starlette's `StreamingResponse` |
-| `test_multi_loop.py` | Several event loops and threads in one process |
+| `test_shutdown_detection.py` | Open streams end on shutdown: many streams, loops and threads |
+| `test_shutdown_uvicorn.py` | The same with a real uvicorn server, stopped by its flag and by SIGTERM |
+| `test_multi_loop.py` | `handle_exit()` and the switch for automatic draining |
 | `test_broadcasting_example.py`, `test_connection_limit_example.py` | Two of the programs in `examples/` |
-| `test_issue{N}.py` | One file per fixed issue, named after its number; most of the shutdown behaviour is tested here |
+| `test_issue{N}.py` | One file per fixed issue, named after its number |
 
 Conventions:
 
 - Test names follow `test_{method}_when{Condition}_then{Expected}`.
 - A bug fix comes with a test in `tests/test_issue{N}.py` that fails without the fix.
-- `tests/conftest.py` resets `AppStatus` and the per-thread shutdown state around every test,
-  and runs the tests on asyncio only. Trio is not tested.
+- `tests/conftest.py` resets `AppStatus` around every test and runs the tests on asyncio only.
+  Trio is not tested.
 - A test that checks whether the library stopped a generator records it in the generator's
   `finally` and reads the record before its own cancel. `except CancelledError` misses a
   generator that is closed at its `yield`, and the test's own cancel stops the generator too.

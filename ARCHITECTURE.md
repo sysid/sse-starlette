@@ -458,7 +458,7 @@ stream is cancelled at once.
 ```mermaid
 sequenceDiagram
     participant U as uvicorn
-    participant W as _shutdown_watcher
+    participant W as poll task of the loop
     participant X as exit listener
     participant G as generator
     participant S as _stream_response
@@ -466,7 +466,7 @@ sequenceDiagram
     participant C as ASGI server
     U->>U: SIGTERM, patched handle_exit sets AppStatus.should_exit
     W->>W: polls every 0.5s, sees should_exit
-    W->>X: event.set()
+    W->>X: finishes, asyncio.wait() returns in every stream
     Note over X: shutdown_event.set() if given, grace period 0
     X->>T: returns, cancel_on_finish cancels siblings
     T-->>S: CancelledError while waiting in anext
@@ -681,42 +681,49 @@ flowchart TD
         APP["application code"] -- "manual" --> SE
         FB["fallback (#132): Server.should_exit via<br/>signal.getsignal(SIGTERM).__self__<br/>re-resolved every poll, never copied (#211)"]
     end
-    subgraph L2["Layer 2: broadcast, one watcher per thread"]
-        WA["_shutdown_watcher, thread A<br/>polls every 0.5s"]
-        WB["_shutdown_watcher, thread B<br/>polls every 0.5s"]
-        WA --> E1["ev1.set()"]
-        WA --> E2["ev2.set()"]
-        WB --> E3["ev3.set()"]
+    subgraph L2["Layer 2: one poll task per event loop"]
+        PA["_poll_for_shutdown, loop A<br/>polls every 0.5s"]
+        PB["_poll_for_shutdown, loop B<br/>polls every 0.5s"]
     end
-    SE --> WA
-    SE --> WB
-    FB -. "if enable_automatic_graceful_drain" .-> WA
-    FB -. "if enable_automatic_graceful_drain" .-> WB
-    E1 --> LX["_listen_for_exit_signal returns<br/>in each response"]
-    E2 --> LX
-    E3 --> LX
+    SE --> PA
+    SE --> PB
+    FB -. "if enable_automatic_graceful_drain" .-> PA
+    FB -. "if enable_automatic_graceful_drain" .-> PB
+    PA -- "finishes" --> LA["_listen_for_exit_signal returns<br/>in each response on loop A"]
+    PB -- "finishes" --> LB["_listen_for_exit_signal returns<br/>in each response on loop B"]
 ```
 
-- Each response registers its own `anyio.Event` in the thread's `_ShutdownState`. One watcher
-  per thread (`threading.local`, #152) broadcasts to all responses in that thread, then sets
-  `watcher_started = False` so a reused loop can start a new one.
-- `_listen_for_exit_signal` returns at once if `AppStatus.should_exit` is already set. It checks
-  again after registering its event, so a signal between the first check and the registration is
-  not lost.
+- The first response on a loop starts the poll task, and all responses of the loop wait for it
+  (#152). They use `asyncio.wait({task})`, not `await task`: a cancelled response would otherwise
+  cancel the task for all others.
+- `_watchers` maps each loop to its poll task. The key is the loop, not the thread, because a task
+  belongs to its loop (#140). A loop closed without cancelling its tasks therefore cannot affect the
+  next loop on the same thread.
+- Both references in `_watchers` are weak. The task refers to its loop, so a strong reference to the
+  task would keep the closed loop in memory.
+- `_listen_for_exit_signal` returns at once if shutdown is already requested. The poll task may be
+  asleep at that moment, and a new stream must not stay open until its next poll.
+- If other code cancels the poll task, all streams of that loop end.
 - Detection latency is up to one poll interval (0.5s).
-- The watcher is started with asyncio's `loop.create_task`. Without a running asyncio loop
-  (e.g. trio, which the tests exclude) no watcher starts. Only an `AppStatus.should_exit` that is
-  already set when a response starts then ends it.
+- Without a running asyncio loop (e.g. trio, which the tests only simulate) each response polls
+  for itself. This is best effort.
 - `AppStatus.disable_automatic_graceful_drain()` turns off both the patched flag and the fallback.
   The application then has to set `AppStatus.should_exit` itself, or streams never end on
   shutdown.
 
 The fallback is server-scoped on purpose (#211). `AppStatus.should_exit` is process-global and
 never reset. Copying one server's exit into it would cancel every stream of every later server in
-the process. Resolving the server only once, when the watcher starts, has the same effect for a
-server started within one poll interval: the old watcher still holds the stopped server. uvicorn
+the process. Resolving the server only once, when the poll task starts, has the same effect for a
+server started within one poll interval: the old poll task still holds the stopped server. uvicorn
 restores the SIGTERM handler only after `serve()` returns, so re-resolving still finds a server
 that is draining.
+
+Two uvicorn stops are not detected, and an open stream then keeps the server from stopping. In both
+cases the application has to set `AppStatus.should_exit`:
+
+- The server runs outside the main thread and is stopped through its own `should_exit`. uvicorn
+  installs no signal handler there, so the fallback cannot find the server.
+- `limit_max_requests` is reached. uvicorn does not set `should_exit` in this case.
 
 ---
 
