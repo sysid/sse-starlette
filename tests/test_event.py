@@ -1,4 +1,7 @@
+import functools
+import json
 from datetime import date
+from enum import Enum
 
 import pytest
 
@@ -123,6 +126,35 @@ def test_ensure_bytes_whenDictHasLineBreakInIdOrEvent_thenRaisesValueError(field
         ensure_bytes({"data": "foo", field: "a\nb"}, sep="\n")
 
 
+class EscapingStr(str):
+    """Escapes what is added to it, like markupsafe.Markup."""
+
+    def __add__(self, other):
+        return EscapingStr(str(self) + other.replace('"', "&#34;"))
+
+    def __radd__(self, other):
+        return EscapingStr(other.replace('"', "&#34;") + str(self))
+
+
+@pytest.mark.parametrize("field", ["id", "event"])
+def test_encode_whenIdOrEventIsEscapingStr_thenDataIsNotEscaped(field):
+    event = ServerSentEvent('{"a":1}', **{field: EscapingStr("x")})
+
+    assert event.encode() == f'{field}: x\r\ndata: {{"a":1}}\r\n\r\n'.encode()
+
+
+class Kind(str, Enum):
+    UPDATE = "update"
+
+
+@pytest.mark.parametrize("field", ["id", "event"])
+def test_encode_whenIdOrEventIsStrEnum_thenSendsItsValue(field):
+    """An f-string would send "Kind.UPDATE" from Python 3.12 on."""
+    event = ServerSentEvent("foo", **{field: Kind.UPDATE})
+
+    assert event.encode() == f"{field}: update\r\ndata: foo\r\n\r\n".encode()
+
+
 class ModelWithAlias:
     """Stands in for a Pydantic model, whose dump depends on mode and by_alias."""
 
@@ -176,6 +208,35 @@ def test_jsonServerSentEvent_whenJsonEncoderPatched_thenPatchDecides(data, monke
     monkeypatch.setattr("json.JSONEncoder.default", lambda self, obj: "patched")
 
     assert JSONServerSentEvent(data).encode() == b'data: "patched"\r\n\r\n'
+
+
+class DateEncoder(json.JSONEncoder):
+    def default(self, o):
+        return o.isoformat() if isinstance(o, date) else super().default(o)
+
+
+@pytest.mark.parametrize(
+    "options", [{"default": str}, {"cls": DateEncoder}], ids=("default", "cls")
+)
+def test_jsonServerSentEvent_whenJsonDumpsPatched_thenPatchEncodesItsTypes(
+    options, monkeypatch
+):
+    """Our own default must not replace the one that the application has set."""
+    monkeypatch.setattr("json.dumps", functools.partial(json.dumps, **options))
+
+    event = JSONServerSentEvent({"day": date(2026, 1, 2)})
+
+    assert event.encode() == b'data: {"day":"2026-01-02"}\r\n\r\n'
+
+
+def test_jsonServerSentEvent_whenPatchedEncoderRejectsModel_thenModelIsStillDumped(
+    monkeypatch,
+):
+    monkeypatch.setattr("json.dumps", functools.partial(json.dumps, cls=DateEncoder))
+
+    event = JSONServerSentEvent(ModelWithAlias())
+
+    assert event.encode() == b'data: {"createdAt":"2026-01-02"}\r\n\r\n'
 
 
 @pytest.mark.parametrize("data", [object(), {"nested": object()}])

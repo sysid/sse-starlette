@@ -1,3 +1,4 @@
+import functools
 import re
 import json
 from typing import Optional, Any, Union
@@ -58,11 +59,14 @@ class ServerSentEvent:
                 ": " + line_sep.join(self._split_lines(str(self.comment))) + self._sep
             )
 
+        # join, because "+" would let a str subclass such as markupsafe.Markup take over
+        # the buffer and escape the data, and an f-string would send the name of a str
+        # enum member instead of its value.
         if self.id is not None:
-            buffer += "id: " + self.id + self._sep
+            buffer += "".join(("id: ", self.id, self._sep))
 
         if self.event is not None:
-            buffer += "event: " + self.event + self._sep
+            buffer += "".join(("event: ", self.event, self._sep))
 
         if self.data is not None:
             # Break multi-line data into multiple data: lines
@@ -95,6 +99,23 @@ def _dump_model(obj: Any) -> Any:
     return obj.model_dump(mode="json", by_alias=True)
 
 
+def _dump_json(data: Any) -> str:
+    dumps = functools.partial(
+        json.dumps,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    )
+    try:
+        # First without our default: it would replace the default or cls that an
+        # application may have patched into json.dumps.
+        return dumps(data)
+    except TypeError:
+        pass
+    return dumps(data, default=_dump_model)
+
+
 class JSONServerSentEvent(ServerSentEvent):
     """
     Helper class to format JSON data for Server-Sent Events (SSE).
@@ -110,16 +131,7 @@ class JSONServerSentEvent(ServerSentEvent):
         **kwargs,
     ) -> None:
         super().__init__(
-            json.dumps(
-                data,
-                ensure_ascii=False,
-                allow_nan=False,
-                indent=None,
-                separators=(",", ":"),
-                default=_dump_model,
-            )
-            if data is not None
-            else None,
+            _dump_json(data) if data is not None else None,
             *args,
             **kwargs,
         )
