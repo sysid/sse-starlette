@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 from sse_starlette.event import ServerSentEvent, JSONServerSentEvent, ensure_bytes
@@ -149,6 +151,31 @@ def test_jsonServerSentEvent_whenDataContainsModel_thenEncodesItsJsonDumpWithAli
     data, expected
 ):
     assert JSONServerSentEvent(data).encode() == expected
+
+
+class AnyAttribute:
+    """Answers every attribute, like unittest.mock.Mock, and so has a model_dump."""
+
+    def __getattr__(self, name):
+        return lambda **kwargs: "not a model"
+
+
+@pytest.mark.parametrize("data", [ModelWithAlias, AnyAttribute()])
+def test_jsonServerSentEvent_whenModelDumpNotDefinedByType_thenRaisesTypeError(data):
+    """A model class is not a model. A Mock would even be dumped forever, because its
+    model_dump() returns the next Mock."""
+    with pytest.raises(TypeError, match="is not JSON serializable"):
+        JSONServerSentEvent(data)
+
+
+@pytest.mark.parametrize(
+    "data", [date(2026, 1, 2), ModelWithAlias()], ids=("date", "model")
+)
+def test_jsonServerSentEvent_whenJsonEncoderPatched_thenPatchDecides(data, monkeypatch):
+    """Some applications extend json globally. Their output must not change."""
+    monkeypatch.setattr("json.JSONEncoder.default", lambda self, obj: "patched")
+
+    assert JSONServerSentEvent(data).encode() == b'data: "patched"\r\n\r\n'
 
 
 @pytest.mark.parametrize("data", [object(), {"nested": object()}])

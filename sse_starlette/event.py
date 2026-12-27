@@ -84,11 +84,15 @@ class ServerSentEvent:
 
 
 def _dump_model(obj: Any) -> Any:
-    # Duck-typed, so that Pydantic does not become a dependency.
-    model_dump = getattr(obj, "model_dump", None)
-    if model_dump is None:
-        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
-    return model_dump(mode="json", by_alias=True)
+    try:
+        # First, because an application may have patched it to support more types.
+        return json.JSONEncoder().default(obj)
+    except TypeError:
+        # Duck-typed, so that Pydantic does not become a dependency. On the type,
+        # because a model class or a Mock has the attribute too, but is no model.
+        if not hasattr(type(obj), "model_dump"):
+            raise
+    return obj.model_dump(mode="json", by_alias=True)
 
 
 class JSONServerSentEvent(ServerSentEvent):
