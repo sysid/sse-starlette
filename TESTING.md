@@ -115,7 +115,7 @@ connection by 1.8 KB.
 
 ### Timings
 
-[asv](https://asv.readthedocs.io) (airspeed velocity) measures how long five workloads take on
+[asv](https://asv.readthedocs.io) (airspeed velocity) measures how long six workloads take on
 two commits and prints the ratio. The workloads are in `benchmarks/benchmarks/response.py`.
 
 ```bash
@@ -133,9 +133,9 @@ sequenceDiagram
     A->>E: build a wheel of each commit
     loop two rounds, order alternating
         A->>E: install the wheel of base
-        E-->>A: timings of the five workloads
+        E-->>A: timings of the six workloads
         A->>E: install the wheel of head
-        E-->>A: timings of the five workloads
+        E-->>A: timings of the six workloads
     end
     A-->>R: table with before, after and ratio
     R-->>R: print it, and in CI add it to the job summary
@@ -195,8 +195,9 @@ before choosing a threshold.
 ### Release log
 
 `benchmarks/releases.md` has one line per release: the four counts of the budgets, and the
-timings as ratios to the release before it. It answers what a pull request cannot: how the
-cost of a connection moved over many releases.
+timings as ratios to the release before it. `time_disconnect_10k_connections_at_once` is not in
+the log: the releases recorded before it existed have no value for it. The log answers what a pull
+request cannot: how the cost of a connection moved over many releases.
 
 ```mermaid
 flowchart LR

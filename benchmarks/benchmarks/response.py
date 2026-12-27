@@ -125,3 +125,49 @@ def time_open_and_disconnect_300_connections():
 
 
 time_open_and_disconnect_300_connections.timeout = TIMEOUT
+
+
+def time_disconnect_10k_connections_at_once():
+    """Open 10,000 connections, let all clients disconnect together, wait for all responses.
+
+    Shows teardown work that grows with the number of open connections, which the benchmark
+    above cannot: it has one connection open at a time. Fewer connections do not show it
+    either: at 1,000 a quadratic teardown was lost in the noise.
+    """
+    connections = 10_000
+
+    async def run():
+        gone, all_streaming = asyncio.Event(), asyncio.Event()
+        streaming = 0
+
+        async def receive():
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal streaming
+            if message["type"] == "http.response.body":
+                streaming += 1
+                if streaming == connections:
+                    all_streaming.set()
+
+        async def idle_after_first_event():
+            yield {"data": "x"}
+            await asyncio.Event().wait()
+
+        responses = [
+            asyncio.ensure_future(
+                EventSourceResponse(idle_after_first_event(), ping=NO_PING)(
+                    SCOPE, receive, send
+                )
+            )
+            for _ in range(connections)
+        ]
+        await all_streaming.wait()
+        gone.set()
+        await asyncio.gather(*responses)
+
+    asyncio.run(run())
+
+
+time_disconnect_10k_connections_at_once.timeout = TIMEOUT
