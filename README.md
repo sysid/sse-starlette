@@ -89,8 +89,9 @@ event = ServerSentEvent(
 ```
 
 `id` and `event` must not contain line breaks, and `id` must not contain NUL: creating such an event
-raises `ValueError`. If you yield a `dict`, the event is created inside the stream, so the error ends
-the stream. Check these values first if they come from a request.
+raises `ValueError`. Before 5.0.0, line breaks were removed silently. If you yield a `dict`, the event
+is created inside the stream, so the error ends the stream. Check these values first if they come from
+a request.
 
 ### JSONServerSentEvent
 
@@ -104,7 +105,26 @@ event = JSONServerSentEvent(
 )
 ```
 
-Pydantic models are encoded with their aliases, also inside dicts, lists and tuples.
+Since 5.0.0, `data` can be or contain Pydantic v2 models, also inside dicts, lists and tuples:
+
+```python
+from datetime import date
+from pydantic import BaseModel, Field
+
+class Order(BaseModel):
+    created_at: date = Field(serialization_alias="createdAt")
+
+order = Order(created_at=date(2026, 1, 2))
+
+JSONServerSentEvent(order)                # data: {"createdAt":"2026-01-02"}
+JSONServerSentEvent({"orders": [order]})  # data: {"orders":[{"createdAt":"2026-01-02"}]}
+```
+
+- Models are encoded with `model_dump(mode="json", by_alias=True)`. For other options, pass your own
+  JSON: `ServerSentEvent(order.model_dump_json(by_alias=True, exclude_none=True))`.
+- Outside a model, types that `json` does not support, such as `date` or `UUID`, still raise
+  `TypeError`. Infinite and NaN floats raise `ValueError`, also inside a model.
+- Pydantic v1 models are not supported and raise `TypeError`.
 
 ## Advanced Usage
 
