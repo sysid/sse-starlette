@@ -1,7 +1,31 @@
 import functools
 import re
 import json
+import warnings
 from typing import Optional, Any, Union
+
+
+def _warn_if_not_text(data: Any) -> None:
+    # Most data is text: leave before the other checks.
+    if isinstance(data, str):
+        return
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        advice = "Decode it to str first."
+    # model_dump on the type, for the reason given in _dump_model.
+    elif isinstance(data, (dict, list, tuple, set, frozenset)) or hasattr(
+        type(data), "model_dump"
+    ):
+        advice = "Use JSONServerSentEvent to send JSON."
+    else:
+        return
+    # Not a DeprecationWarning: Python hides those by default if they point to a library,
+    # as they do for a yielded dict.
+    warnings.warn(
+        f"data of type {type(data).__name__} is sent as its Python repr, which clients "
+        f"cannot parse. {advice} This will raise a TypeError in 6.0.0.",
+        FutureWarning,
+        stacklevel=3,
+    )
 
 
 class ServerSentEvent:
@@ -22,6 +46,9 @@ class ServerSentEvent:
         comment: Optional[str] = None,
         sep: Optional[str] = None,
     ) -> None:
+        # ponytail: data assigned after creation is not checked. The TypeError of 6.0.0
+        # should also run in encode(), like _check_single_line_fields().
+        _warn_if_not_text(data)
         self.data = data
         self.event = event
         self.id = id
@@ -145,4 +172,5 @@ def ensure_bytes(data: Union[bytes, dict, ServerSentEvent, Any], sep: str) -> by
     if isinstance(data, dict):
         data = {**data, "sep": sep}
         return ServerSentEvent(**data).encode()
+    _warn_if_not_text(data)
     return ServerSentEvent(str(data), sep=sep).encode()

@@ -46,7 +46,7 @@ from fastapi import Depends, FastAPI, Query
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from starlette.requests import Request
 
-from sse_starlette import EventSourceResponse
+from sse_starlette import EventSourceResponse, JSONServerSentEvent
 
 db_bind = create_async_engine("sqlite+aiosqlite:///:memory:")
 AsyncSessionLocal = async_sessionmaker(bind=db_bind, expire_on_commit=False)
@@ -111,7 +111,7 @@ class TaskDatabaseStream:
     def __aiter__(self) -> "TaskDatabaseStream":
         return self
 
-    async def __anext__(self) -> dict:
+    async def __anext__(self) -> JSONServerSentEvent:
         """
         Lazy evaluation: Database query happens here, not in __init__.
 
@@ -134,16 +134,16 @@ class TaskDatabaseStream:
         # Add small delay to demonstrate streaming behavior
         await asyncio.sleep(0.3)
 
-        return {
-            "data": {
+        return JSONServerSentEvent(
+            data={
                 "id": result.id,
                 "title": result.title,
                 "description": result.description,
                 "completed": bool(result.completed),
             },
-            "event": "task",
-            "id": str(result.id),
-        }
+            event="task",
+            id=str(result.id),
+        )
 
     async def _execute_query(self):
         """
@@ -214,16 +214,16 @@ async def correct_task_stream(
             if await request.is_disconnected():
                 break
 
-            yield {
-                "data": {
+            yield JSONServerSentEvent(
+                data={
                     "id": row.id,
                     "title": row.title,
                     "description": row.description,
                     "completed": bool(row.completed),
                 },
-                "event": "task",
-                "id": str(row.id),
-            }
+                event="task",
+                id=str(row.id),
+            )
 
             await asyncio.sleep(0.3)
 
@@ -246,7 +246,7 @@ async def incorrect_task_stream_example(
     rows = result.fetchall()
 
     for row in rows:
-        yield {"data": dict(row._mapping), "event": "task"}
+        yield JSONServerSentEvent(data=dict(row._mapping), event="task")
 
 
 @app.get("/tasks/stream")

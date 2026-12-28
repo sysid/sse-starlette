@@ -123,6 +123,10 @@ event = JSONServerSentEvent(
 )
 ```
 
+Do not pass a `dict`, a list, `bytes` or a model as `data` of a `ServerSentEvent` or of a yielded
+`dict`. It is sent as its Python repr, e.g. `{'field': 'value'}`, which a client cannot parse as JSON.
+This emits a `FutureWarning` and will raise a `TypeError` in 6.0.0.
+
 Since 5.0.0, `data` can be or contain Pydantic v2 models, also inside dicts, lists and tuples:
 
 ```python

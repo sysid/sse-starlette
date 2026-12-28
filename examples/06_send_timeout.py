@@ -34,7 +34,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.routing import Route
 
-from sse_starlette import EventSourceResponse
+from sse_starlette import EventSourceResponse, JSONServerSentEvent
 
 
 async def events(request):
@@ -45,7 +45,7 @@ async def events(request):
                 i += 1
                 if i % 100 == 0:
                     print(f"Sent {i} events")
-                yield dict(data={i: " " * 4096})
+                yield JSONServerSentEvent(data={i: " " * 4096})
                 await anyio.sleep(0.001)
         finally:
             print("disconnected")
