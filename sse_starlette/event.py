@@ -16,7 +16,7 @@ def _warn_if_not_text(data: Any) -> None:
     if isinstance(data, (bytes, bytearray, memoryview)):
         hint = "Decode it first."
     warnings.warn(
-        f"data should be text, got {type(data).__name__}; its Python repr is sent. "
+        f"data should be text, got {type(data).__name__}; its str() is sent. "
         f"{hint} This will raise TypeError in 6.0.0.",
         DeprecationWarning,
         stacklevel=3,

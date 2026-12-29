@@ -2,7 +2,7 @@ import warnings
 
 import pytest
 
-from sse_starlette.event import ServerSentEvent, ensure_bytes
+from sse_starlette.event import JSONServerSentEvent, ServerSentEvent, ensure_bytes
 
 
 class Model:
@@ -36,3 +36,18 @@ def test_other_data_does_not_warn(data):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         ServerSentEvent(data=data).encode()
+
+
+def test_json_event_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        JSONServerSentEvent({"a": 1}).encode()
+
+
+def test_warning_says_str_of_the_value_is_sent():
+    class Named(Model):
+        def __str__(self):
+            return "name='lamp'"
+
+    with pytest.warns(DeprecationWarning, match=r"its str\(\) is sent"):
+        assert b"data: name='lamp'" in ServerSentEvent(data=Named()).encode()
