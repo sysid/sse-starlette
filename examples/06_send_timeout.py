@@ -29,6 +29,8 @@ Test with curl:
     # Press Ctrl+Z to suspend
 """
 
+import json
+
 import anyio
 import uvicorn
 from starlette.applications import Starlette
@@ -45,7 +47,7 @@ async def events(request):
                 i += 1
                 if i % 100 == 0:
                     print(f"Sent {i} events")
-                yield dict(data={i: " " * 4096})
+                yield dict(data=json.dumps({i: " " * 4096}))
                 await anyio.sleep(0.001)
         finally:
             print("disconnected")

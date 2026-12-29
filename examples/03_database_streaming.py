@@ -37,6 +37,7 @@ Test with curl:
 """
 
 import asyncio
+import json
 import typing as T
 from typing import AsyncGenerator, Optional
 
@@ -135,12 +136,14 @@ class TaskDatabaseStream:
         await asyncio.sleep(0.3)
 
         return {
-            "data": {
-                "id": result.id,
-                "title": result.title,
-                "description": result.description,
-                "completed": bool(result.completed),
-            },
+            "data": json.dumps(
+                {
+                    "id": result.id,
+                    "title": result.title,
+                    "description": result.description,
+                    "completed": bool(result.completed),
+                }
+            ),
             "event": "task",
             "id": str(result.id),
         }
@@ -215,12 +218,14 @@ async def correct_task_stream(
                 break
 
             yield {
-                "data": {
-                    "id": row.id,
-                    "title": row.title,
-                    "description": row.description,
-                    "completed": bool(row.completed),
-                },
+                "data": json.dumps(
+                    {
+                        "id": row.id,
+                        "title": row.title,
+                        "description": row.description,
+                        "completed": bool(row.completed),
+                    }
+                ),
                 "event": "task",
                 "id": str(row.id),
             }

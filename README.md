@@ -111,6 +111,10 @@ raises `ValueError`. Before 5.0.0, line breaks were removed silently. If you yie
 is created inside the stream, so the error ends the stream. Check these values first if they come from
 a request.
 
+`data` should be text. A `dict`, a `list`, a `tuple`, a `set`, bytes or a Pydantic model is sent as
+its Python repr, warns with `DeprecationWarning`, and will raise `TypeError` in 6.0.0. Use
+`JSONServerSentEvent` to send JSON.
+
 ### JSONServerSentEvent
 
 For an easy way to send json data as SSE events:
