@@ -265,7 +265,7 @@ class EventSourceResponse(Response):
         ping_message_factory: Callable returning custom ping ServerSentEvent.
         data_sender_callable: Async callable for push-based data sending.
         send_timeout: Timeout in seconds for each send of the response headers, an
-            event or a heartbeat. Middleware that delays the headers counts against
+            event, a heartbeat or the closing body. Middleware time counts against
             it. Must be > 0; ``None`` means no limit.
         client_close_handler_callable: Async callback awaited with the
             ``http.disconnect`` message as soon as it arrives. The stream is
@@ -526,13 +526,9 @@ class EventSourceResponse(Response):
             # _listen_for_disconnect could wake on any non-disconnect message during
             # that send, see active=False, return, and cancel_on_finish would cancel
             # the closing send itself.
-            try:
-                await send(
-                    {"type": "http.response.body", "body": b"", "more_body": False}
-                )
-            except BaseException:
-                self._send_interrupted = True
-                raise
+            await self._send_with_timeout(
+                send, {"type": "http.response.body", "body": b"", "more_body": False}
+            )
             self._response_complete = True
             self.active = False
 
