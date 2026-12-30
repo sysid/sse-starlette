@@ -266,7 +266,7 @@ def test_cleanupTimeout_whenNegative_thenRaisesValueError():
 async def test_closingFrame_whenSendStalls_thenInterruptionEndsResponse(
     interruption, monkeypatch
 ):
-    """#217's other site: the closing frame needs no deadline because it has no shield."""
+    """#217's other site: no shield, so an interruption ends it even without send_timeout."""
     closing_frame_started = anyio.Event()
     events = []
 

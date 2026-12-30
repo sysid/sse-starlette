@@ -318,6 +318,15 @@ def test_retry_is_int():
     assert str(ctx.value) == "retry argument must be int"
 
 
+def test_retry_whenIntSubclassFormatsWithUnits_thenEncodesDigitsOnly():
+    class Milliseconds(int):
+        def __str__(self):
+            return f"{int(self)} ms"
+
+    event = ServerSentEvent(retry=Milliseconds(1500))
+    assert event.encode() == b"retry: 1500\r\n\r\n"
+
+
 def test_retry_whenNegative_thenRaisesValueError():
     """A client ignores a negative retry field (WHATWG HTML 9.2.6)."""
     with pytest.raises(ValueError, match="retry argument must be >= 0"):

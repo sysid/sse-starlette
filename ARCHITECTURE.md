@@ -46,7 +46,7 @@ everything from them.
 | `_response_started` | `_stream_response`, after the start send | `_ping`: may a heartbeat go out yet? closing frame owed? |
 | `_response_complete` | `_stream_response` after its closing send; the owed closing send in `__call__` | closing frame owed? |
 | `_disconnect_message` | `_listen_for_disconnect` on `http.disconnect` | close handler to run? closing frame owed? |
-| `_send_interrupted` | `_send_with_timeout` on timeout or any `BaseException`; the closing send in `_stream_response` on any `BaseException` | closing frame owed? |
+| `_send_interrupted` | `_send_with_timeout`, on timeout or any `BaseException` | closing frame owed? |
 | `_entered_iterator` | `_stream_response`: `aiter(body_iterator)` | `_close_body_iterator` |
 | `_race_scope` | `__call__`: the cancel scope of the race group | `_send_with_timeout`: has the stream been cancelled? |
 
@@ -249,7 +249,7 @@ not hand items to the stream (see above).
 | `http.response.start` | `_stream_response` | yes | no | yes |
 | data chunk | `_stream_response` | yes | no | yes |
 | ping | `_ping` | yes | yes; skipped when `active` is `False` | yes |
-| closing frame | `_stream_response` | no | yes | yes |
+| closing frame | `_stream_response` | yes | yes | yes |
 | owed closing frame | `__call__`, after both groups | yes | no (all tasks done) | yes |
 | HEAD start + empty body | `__call__` | yes | no | yes |
 
@@ -277,9 +277,11 @@ every end of the race: a task that returns, a task that raises, a disconnect. A 
 outside does not set it. Nothing is lost there: that cancellation is delivered at the next
 checkpoint, and no closing frame is owed to a response that leaves with `CancelledError`.
 
-The closing send in `_stream_response` has no deadline. It needs none: it is not shielded, so a
-disconnect or shutdown cancels a stalled send there
-(`test_closingFrame_whenSendStalls_thenInterruptionEndsResponse`).
+The closing send in `_stream_response` needs `send_timeout` like every other send. It is not
+shielded, so a disconnect or shutdown cancels a stalled send there
+(`test_closingFrame_whenSendStalls_thenInterruptionEndsResponse`). But a client that keeps the
+socket open and stops reading causes no disconnect: without `send_timeout`, the finished stream
+then hangs until the client goes away, the server shuts down or the request is cancelled.
 
 ---
 
@@ -388,8 +390,9 @@ application. That `CancelledError` then skips the background task.
 ### 3. Run the Background Task
 
 The background task runs only when no exception or outside cancellation left the task group. A
-send timeout (headers, data or ping), a generator or encoding error, a close handler error, and an
-outside cancellation all skip it.
+send timeout (headers, data, ping or the closing frame of a finished stream), a generator or
+encoding error, a close handler error, and an outside cancellation all skip it. Only a timeout of
+the owed closing frame (step 2) does not.
 
 ---
 
@@ -538,8 +541,9 @@ told that shutdown has begun.
 ## Flow 5: Send Timeout
 
 Both writing tasks share `_send_with_timeout()`, which applies `send_timeout`. There are therefore
-**three** origins. All set `_send_interrupted` and raise `SendTimeoutError`, and all end with
-`SendTimeoutError` leaving `__call__`. None sends a closing frame or runs the background task.
+**four** origins. All set `_send_interrupted` and raise `SendTimeoutError`, and all end with
+`SendTimeoutError` leaving `__call__`. None attempts a closing frame afterwards or runs the
+background task.
 
 ### 5a: Data Send Times Out
 
@@ -594,6 +598,15 @@ stalls: it needs the timeout itself. The generator has not started, so its `fina
 Middleware that holds the headers back for longer than `send_timeout` ends the response this way too.
 
 Asserted by `test_startSend_whenPeerStalls_thenRaisesSendTimeoutError`.
+
+### 5d: Closing Send Times Out
+
+The generator is exhausted and every event has been passed to the server, but the peer stopped
+reading before the closing frame. The background task is skipped here too, although no event is
+missing: the server never accepted the end of the response, so it did not complete.
+
+Asserted by
+`test_normalCompletion_whenClosingSendStalls_thenRaisesSendTimeoutErrorAndSkipsBackground`.
 
 ---
 
@@ -736,6 +749,7 @@ cases the application has to set `AppStatus.should_exit`:
 | Data send times out | `_stream_response` raises | `GeneratorExit` from `aclose()` | no | no | `SendTimeoutError` |
 | Headers send times out | `_stream_response` raises | nothing, it never started | no | no | `SendTimeoutError` |
 | Heartbeat send times out | `_ping` raises | `CancelledError` | no | no | `SendTimeoutError` |
+| Closing send times out | `_stream_response` raises | normal end | attempted once, cut short | no | `SendTimeoutError` |
 | Generator, encoding or producer error | the raising task | see Flow 6 | no | no | the error |
 | Cancellation from outside | — | `CancelledError` | no | no | `CancelledError` |
 

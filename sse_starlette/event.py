@@ -81,7 +81,8 @@ class ServerSentEvent:
                 raise TypeError("retry argument must be int")
             if self.retry < 0:
                 raise ValueError("retry argument must be >= 0")
-            buffer += f"retry: {self.retry}{self._sep}"
+            # Clients only accept ASCII digits, even if an int subclass displays units.
+            buffer += f"retry: {int.__repr__(self.retry)}{self._sep}"
 
         buffer += self._sep
         return buffer.encode("utf-8")

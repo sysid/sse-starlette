@@ -204,6 +204,20 @@ class TestEventSourceResponse:
 
         assert cleanup_executed, "Cleanup should be executed on timeout"
 
+    @pytest.mark.parametrize(
+        "option",
+        [
+            "ping",
+            "send_timeout",
+            "shutdown_grace_period",
+            "cleanup_timeout",
+            "close_handler_timeout",
+        ],
+    )
+    def test_streamTimer_whenNaN_thenFailsBeforeStreaming(self, option):
+        with pytest.raises(ValueError, match=option):
+            EventSourceResponse(iter(()), **{option: math.nan})
+
     @pytest.mark.parametrize("send_timeout", [0, -1])
     def test_sendTimeout_whenNotPositive_thenRaisesValueError(self, send_timeout):
         # A deadline that has already passed cancels every send, so the first

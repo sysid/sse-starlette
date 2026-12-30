@@ -93,8 +93,11 @@ async def test_normalCompletion_whenStreamEnds_thenClosingBodySentOnce():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("items", [[], [{"data": "last"}]])
-async def test_normalCompletion_whenClosingSendStalls_thenRaisesSendTimeoutError(items):
+async def test_normalCompletion_whenClosingSendStalls_thenRaisesSendTimeoutErrorAndSkipsBackground(
+    items,
+):
     sent = []
+    background_ran = False
 
     async def send(message):
         sent.append(message)
@@ -105,7 +108,13 @@ async def test_normalCompletion_whenClosingSendStalls_thenRaisesSendTimeoutError
         for item in items:
             yield item
 
-    response = EventSourceResponse(events(), ping=0, send_timeout=0.1)
+    async def background():
+        nonlocal background_ran
+        background_ran = True
+
+    response = EventSourceResponse(
+        events(), ping=0, send_timeout=0.1, background=BackgroundTask(background)
+    )
     with anyio.fail_after(2):
         with pytest.raises(SendTimeoutError):
             await response(SCOPE, _blocking_receive, send)
@@ -113,6 +122,7 @@ async def test_normalCompletion_whenClosingSendStalls_thenRaisesSendTimeoutError
     assert sent[0]["type"] == "http.response.start"
     assert len(sent) == len(items) + 2
     assert _closing_messages(sent) == [FINAL]
+    assert not background_ran, "the response did not complete"
 
 
 @pytest.mark.anyio
