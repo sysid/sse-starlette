@@ -31,6 +31,8 @@ class ServerSentEvent:
         # Fail where the event is created: the same event may go to many streams, and
         # an error in encode() would end all of them.
         self._check_single_line_fields()
+        if retry is not None:
+            self._check_retry()
 
     def _check_single_line_fields(self) -> None:
         # Runs twice per event, so no loop over the two fields.
@@ -41,6 +43,13 @@ class ServerSentEvent:
                 raise ValueError("id must not contain NUL")
         if self.event is not None and ("\n" in self.event or "\r" in self.event):
             raise ValueError("event must not contain line breaks")
+
+    def _check_retry(self) -> None:
+        # bool is an int subclass but would encode as "True"/"False".
+        if not isinstance(self.retry, int) or isinstance(self.retry, bool):
+            raise TypeError("retry argument must be int")
+        if self.retry < 0:
+            raise ValueError("retry argument must be >= 0")
 
     def _split_lines(self, text: str) -> list[str]:
         # Most text has no line break, and the regex is slow: skip it then.
@@ -76,11 +85,8 @@ class ServerSentEvent:
             )
 
         if self.retry is not None:
-            # bool is an int subclass but would encode as "True"/"False".
-            if not isinstance(self.retry, int) or isinstance(self.retry, bool):
-                raise TypeError("retry argument must be int")
-            if self.retry < 0:
-                raise ValueError("retry argument must be >= 0")
+            # Again, because retry may have been assigned after creation.
+            self._check_retry()
             # Clients only accept ASCII digits, even if an int subclass displays units.
             buffer += f"retry: {int.__repr__(self.retry)}{self._sep}"
 
