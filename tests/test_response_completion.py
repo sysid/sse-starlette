@@ -25,7 +25,7 @@ from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.routing import Route
 
-from sse_starlette.sse import AppStatus, EventSourceResponse
+from sse_starlette.sse import AppStatus, EventSourceResponse, SendTimeoutError
 
 FINAL = {"type": "http.response.body", "body": b"", "more_body": False}
 SCOPE = {"type": "http", "method": "GET", "headers": []}
@@ -88,6 +88,30 @@ async def test_normalCompletion_whenStreamEnds_thenClosingBodySentOnce():
         await EventSourceResponse(events(), ping=0)(SCOPE, _blocking_receive, send)
 
     assert sent[-1] == FINAL
+    assert _closing_messages(sent) == [FINAL]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("items", [[], [{"data": "last"}]])
+async def test_normalCompletion_whenClosingSendStalls_thenRaisesSendTimeoutError(items):
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+        if message == FINAL:
+            await anyio.sleep_forever()
+
+    async def events():
+        for item in items:
+            yield item
+
+    response = EventSourceResponse(events(), ping=0, send_timeout=0.1)
+    with anyio.fail_after(2):
+        with pytest.raises(SendTimeoutError):
+            await response(SCOPE, _blocking_receive, send)
+
+    assert sent[0]["type"] == "http.response.start"
+    assert len(sent) == len(items) + 2
     assert _closing_messages(sent) == [FINAL]
 
 
