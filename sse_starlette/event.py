@@ -1,4 +1,4 @@
-import functools
+import io
 import re
 import json
 from typing import Optional, Any, Union
@@ -28,52 +28,36 @@ class ServerSentEvent:
         self.retry = retry
         self.comment = comment
         self._sep = sep if sep is not None else self.DEFAULT_SEPARATOR
-        # Fail where the event is created: the same event may go to many streams, and
-        # an error in encode() would end all of them.
-        self._check_single_line_fields()
-
-    def _check_single_line_fields(self) -> None:
-        # Runs twice per event, so no loop over the two fields.
-        if self.id is not None:
-            if "\n" in self.id or "\r" in self.id:
-                raise ValueError("id must not contain line breaks")
-            if "\0" in self.id:
-                raise ValueError("id must not contain NUL")
-        if self.event is not None and ("\n" in self.event or "\r" in self.event):
-            raise ValueError("event must not contain line breaks")
-
-    def _split_lines(self, text: str) -> list[str]:
-        # Most text has no line break, and the regex is slow: skip it then.
-        if "\n" not in text and "\r" not in text:
-            return [text]
-        return self._LINE_SEP_EXPR.split(text)
 
     def encode(self) -> bytes:
-        # Again, because the fields may have been assigned after creation.
-        self._check_single_line_fields()
-
-        buffer = ""
+        buffer = io.StringIO()
         if self.comment is not None:
-            line_sep = f"{self._sep}: "
-            buffer += (
-                ": " + line_sep.join(self._split_lines(str(self.comment))) + self._sep
-            )
+            for chunk in self._LINE_SEP_EXPR.split(str(self.comment)):
+                buffer.write(f": {chunk}{self._sep}")
 
-        # join, because "+" would let a str subclass such as markupsafe.Markup take over
-        # the buffer and escape the data, and an f-string would send the name of a str
-        # enum member instead of its value.
         if self.id is not None:
-            buffer += "".join(("id: ", self.id, self._sep))
+            if "\0" in self.id:
+                raise ValueError("event id must not contain NUL")
+            # Clean newlines in the event id
+            buffer.write("id: " + self._LINE_SEP_EXPR.sub("", self.id) + self._sep)
 
         if self.event is not None:
-            buffer += "".join(("event: ", self.event, self._sep))
+            # Clean newlines in the event name
+            buffer.write(
+                "event: " + self._LINE_SEP_EXPR.sub("", self.event) + self._sep
+            )
 
         if self.data is not None:
-            # Break multi-line data into multiple data: lines
-            line_sep = f"{self._sep}data: "
-            buffer += (
-                "data: " + line_sep.join(self._split_lines(str(self.data))) + self._sep
+            # bytes are decoded instead of str()'d: str(b"x") would send the
+            # Python repr (b'x') as the payload.
+            data = (
+                bytes(self.data).decode("utf-8")
+                if isinstance(self.data, (bytes, bytearray, memoryview))
+                else str(self.data)
             )
+            # Break multi-line data into multiple data: lines
+            for chunk in self._LINE_SEP_EXPR.split(data):
+                buffer.write(f"data: {chunk}{self._sep}")
 
         if self.retry is not None:
             # bool is an int subclass but would encode as "True"/"False".
@@ -81,48 +65,15 @@ class ServerSentEvent:
                 raise TypeError("retry argument must be int")
             if self.retry < 0:
                 raise ValueError("retry argument must be >= 0")
-            # Clients only accept ASCII digits, even if an int subclass displays units.
-            buffer += f"retry: {int.__repr__(self.retry)}{self._sep}"
+            buffer.write(f"retry: {self.retry}{self._sep}")
 
-        buffer += self._sep
-        return buffer.encode("utf-8")
-
-
-def _dump_model(obj: Any) -> Any:
-    try:
-        # First, because an application may have patched it to support more types.
-        return json.JSONEncoder().default(obj)
-    except TypeError:
-        # Duck-typed, so that Pydantic does not become a dependency. On the type,
-        # because a model class or a Mock has the attribute too, but is no model.
-        if not hasattr(type(obj), "model_dump"):
-            raise
-    return obj.model_dump(mode="json", by_alias=True)
-
-
-def _dump_json(data: Any) -> str:
-    dumps = functools.partial(
-        json.dumps,
-        ensure_ascii=False,
-        allow_nan=False,
-        indent=None,
-        separators=(",", ":"),
-    )
-    try:
-        # First without our default: it would replace the default or cls that an
-        # application may have patched into json.dumps.
-        return dumps(data)
-    except TypeError:
-        pass
-    return dumps(data, default=_dump_model)
+        buffer.write(self._sep)
+        return buffer.getvalue().encode("utf-8")
 
 
 class JSONServerSentEvent(ServerSentEvent):
     """
     Helper class to format JSON data for Server-Sent Events (SSE).
-
-    Pydantic v2 models are encoded with their aliases, also inside dicts, lists and
-    tuples.
     """
 
     def __init__(
@@ -132,7 +83,15 @@ class JSONServerSentEvent(ServerSentEvent):
         **kwargs,
     ) -> None:
         super().__init__(
-            _dump_json(data) if data is not None else None,
+            json.dumps(
+                data,
+                ensure_ascii=False,
+                allow_nan=False,
+                indent=None,
+                separators=(",", ":"),
+            )
+            if data is not None
+            else None,
             *args,
             **kwargs,
         )
