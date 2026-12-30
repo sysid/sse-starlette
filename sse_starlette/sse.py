@@ -348,7 +348,7 @@ class EventSourceResponse(Response):
         self.data_sender_callable = data_sender_callable
         # anyio cancels a scope whose deadline has already passed as it is entered,
         # so a send_timeout of 0 or less would fail every send.
-        if send_timeout is not None and send_timeout <= 0:
+        if send_timeout is not None and not send_timeout > 0:
             raise ValueError("send_timeout must be > 0")
         self.send_timeout = send_timeout
 
@@ -377,7 +377,7 @@ class EventSourceResponse(Response):
         # aclose() it needs a deadline of its own. Not cleanup_timeout: that one is
         # released as the budget of the iterator close, where 0 means "do not wait",
         # and 0 here would cancel every handler at its first await.
-        if close_handler_timeout is not None and close_handler_timeout < 0:
+        if close_handler_timeout is not None and not close_handler_timeout >= 0:
             raise ValueError("close_handler_timeout must be >= 0")
         self._close_handler_timeout = close_handler_timeout
 
@@ -386,14 +386,14 @@ class EventSourceResponse(Response):
         # your ASGI server's graceful shutdown timeout (e.g. uvicorn's
         # --timeout-graceful-shutdown), otherwise the process is killed before
         # the grace period expires.
-        if shutdown_grace_period < 0:
+        if not shutdown_grace_period >= 0:
             raise ValueError("shutdown_grace_period must be >= 0")
         self._shutdown_event = shutdown_event
         self._shutdown_grace_period = shutdown_grace_period
 
         # Issue #217: nothing outside a shield can cancel it, so the shielded
         # aclose() in _close_body_iterator needs its own deadline.
-        if cleanup_timeout is not None and cleanup_timeout < 0:
+        if cleanup_timeout is not None and not cleanup_timeout >= 0:
             raise ValueError("cleanup_timeout must be >= 0")
         self._cleanup_timeout = cleanup_timeout
         # Cancel scope of the race of the response tasks, set by __call__.
@@ -421,7 +421,7 @@ class EventSourceResponse(Response):
     def ping_interval(self, value: Union[int, float]) -> None:
         if not isinstance(value, (int, float)):
             raise TypeError("ping interval must be int or float")
-        if value < 0:
+        if not value >= 0:
             raise ValueError("ping interval must be >= 0 (0 disables ping)")
         self._ping_interval = value
 
