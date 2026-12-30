@@ -359,3 +359,11 @@ def test_encode_whenCommentHasLineBreak_thenEveryLineIsAComment(line_break):
 )
 def test_encode_whenDataAtLineBreakBoundary_thenLinesArePreserved(data, expected):
     assert ServerSentEvent(data).encode() == expected.encode()
+
+
+@pytest.mark.parametrize("sep", ["", "x", "\n\n", "\r\r", "\r\n\r\n"])
+def test_invalid_sep_raises(sep):
+    # EventSourceResponse already rejects these; a directly yielded
+    # ServerSentEvent must not silently produce a malformed stream.
+    with pytest.raises(ValueError, match="sep must be one of"):
+        ServerSentEvent("foo", sep=sep)

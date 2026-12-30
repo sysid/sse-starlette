@@ -27,6 +27,10 @@ class ServerSentEvent:
         self.id = id
         self.retry = retry
         self.comment = comment
+        # Same check as EventSourceResponse: anything else would silently
+        # produce a stream that clients cannot split into events.
+        if sep not in (None, "\r\n", "\r", "\n"):
+            raise ValueError(f"sep must be one of: \\r\\n, \\r, \\n, got: {sep!r}")
         self._sep = sep if sep is not None else self.DEFAULT_SEPARATOR
         # Fail where the event is created: the same event may go to many streams, and
         # an error in encode() would end all of them.
