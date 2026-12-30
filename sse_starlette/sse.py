@@ -348,6 +348,8 @@ class EventSourceResponse(Response):
         self.data_sender_callable = data_sender_callable
         # anyio cancels a scope whose deadline has already passed as it is entered,
         # so a send_timeout of 0 or less would fail every send.
+        # Here and below, "not x > 0" instead of "x <= 0" also rejects NaN, for which
+        # every comparison is False.
         if send_timeout is not None and not send_timeout > 0:
             raise ValueError("send_timeout must be > 0")
         self.send_timeout = send_timeout
