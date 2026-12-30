@@ -341,6 +341,38 @@ def test_retry_whenBool_thenRaisesTypeError(retry):
         ServerSentEvent("foo", retry=retry).encode()
 
 
+@pytest.mark.parametrize("event_class", [ServerSentEvent, JSONServerSentEvent])
+@pytest.mark.parametrize(
+    "retry, error, message",
+    [
+        ("ten", TypeError, "retry argument must be int"),
+        (1.5, TypeError, "retry argument must be int"),
+        (True, TypeError, "retry argument must be int"),
+        (-1, ValueError, "retry argument must be >= 0"),
+    ],
+)
+def test_init_whenRetryInvalid_thenRaises(event_class, retry, error, message):
+    """Like id and event: the same event may go to many streams, and an error in
+    encode() would end all of them."""
+    with pytest.raises(error, match=message):
+        event_class("foo", retry=retry)
+
+
+def test_ensure_bytes_whenDictHasInvalidRetry_thenRaisesValueError():
+    with pytest.raises(ValueError, match="retry argument must be >= 0"):
+        ensure_bytes({"data": "foo", "retry": -1}, sep="\n")
+
+
+@pytest.mark.parametrize(
+    "retry, error", [("ten", TypeError), (True, TypeError), (-1, ValueError)]
+)
+def test_encode_whenInvalidRetryAssignedAfterCreation_thenRaises(retry, error):
+    event = ServerSentEvent("foo", retry=1000)
+    event.retry = retry
+    with pytest.raises(error):
+        event.encode()
+
+
 @pytest.mark.parametrize("line_break", ["\n", "\r", "\r\n"], ids=("LF", "CR", "CR+LF"))
 def test_encode_whenCommentHasLineBreak_thenEveryLineIsAComment(line_break):
     """Without the colon, the second line would reach the client as a data field."""

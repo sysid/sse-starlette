@@ -107,7 +107,8 @@ event = ServerSentEvent(
 ```
 
 `id` and `event` must not contain line breaks, and `id` must not contain NUL: creating such an event
-raises `ValueError`. Before 5.0.0, line breaks were removed silently. If you yield a `dict`, the event
+raises `ValueError`. Before 5.0.0, line breaks were removed silently. `retry` must be an `int` of at
+least 0: creating an event with another value raises `TypeError` or `ValueError`. If you yield a `dict`, the event
 is created inside the stream, so the error ends the stream. Check these values first if they come from
 a request.
 
