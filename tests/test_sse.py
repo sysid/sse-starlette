@@ -1,7 +1,9 @@
 import asyncio
+import gc
 import logging
 import math
 import threading
+import weakref
 from functools import partial
 
 import anyio
@@ -710,6 +712,30 @@ class TestEventSourceResponse:
             assert cleanup == ["subscription closed", "generator closed"]
         finally:
             await subscription.publisher.aclose()
+
+    @pytest.mark.anyio
+    async def test_stream_whenWaitingForNextEvent_thenReleasesSentEvent(self):
+        async def events():
+            first = ServerSentEvent("first")
+            ref = weakref.ref(first)
+            yield first
+            del first
+            # The stream may wait here indefinitely for the next update.
+            gc.collect()
+            assert ref() is None
+            yield "second"
+
+        sent = []
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                sent.append(message["body"])
+
+        response = EventSourceResponse(events(), ping=0)
+        await response(
+            {"type": "http", "method": "GET", "headers": []}, anyio.sleep_forever, send
+        )
+        assert sent == [b"data: first\r\n\r\n", b"data: second\r\n\r\n", b""]
 
     @pytest.mark.anyio
     async def test_stream_whenIterableEndsNormally_thenClosesItOnce(self):
