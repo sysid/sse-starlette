@@ -522,6 +522,8 @@ class EventSourceResponse(Response):
                 send,
                 {"type": "http.response.body", "body": chunk, "more_body": True},
             )
+            # Drop both references before a potentially indefinite wait for the next event.
+            del data, chunk
 
         async with self._send_lock:
             # Flip `active` only after the closing send returns. If it flipped first,
