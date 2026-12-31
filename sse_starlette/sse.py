@@ -460,6 +460,14 @@ class EventSourceResponse(Response):
             self._send_interrupted = True
             raise SendTimeoutError()
 
+    async def _close_content(self) -> None:
+        try:
+            await self._close_body_iterator()
+        finally:
+            # Closing Starlette's async adapter does not close its source.
+            if self._sync_content is not None:
+                await self._sync_content.close_iterator()
+
     async def _close_body_iterator(self) -> None:
         """Close the body once, after every task of the race has finished.
 
@@ -734,17 +742,23 @@ class EventSourceResponse(Response):
         # an empty body -- and both Response and FileResponse still run the
         # background task, so this follows the same contract.
         if scope["type"] == "http" and scope["method"].upper() == "HEAD":
-            await self._send_with_timeout(
-                send,
-                {
-                    "type": "http.response.start",
-                    "status": self.status_code,
-                    "headers": self.raw_headers,
-                },
-            )
-            await self._send_with_timeout(
-                send, {"type": "http.response.body", "body": b"", "more_body": False}
-            )
+            try:
+                await self._send_with_timeout(
+                    send,
+                    {
+                        "type": "http.response.start",
+                        "status": self.status_code,
+                        "headers": self.raw_headers,
+                    },
+                )
+                await self._send_with_timeout(
+                    send,
+                    {"type": "http.response.body", "body": b"", "more_body": False},
+                )
+            finally:
+                # The endpoint may have opened a resource before constructing
+                # the response, even though HEAD never enters the iterator.
+                await self._close_content()
             if self.background is not None:
                 await self.background()
             return
@@ -808,12 +822,7 @@ class EventSourceResponse(Response):
                                 cancel_on_finish, listen_for_disconnect
                             )
                     finally:
-                        try:
-                            await self._close_body_iterator()
-                        finally:
-                            # Closing Starlette's async adapter does not close its source.
-                            if self._sync_content is not None:
-                                await self._sync_content.close_iterator()
+                        await self._close_content()
 
         # The exit signal cancels _stream_response while it waits for the next event,
         # before it sends the closing body. Without one the ASGI server sees a started

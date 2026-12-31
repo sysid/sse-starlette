@@ -295,6 +295,49 @@ async def test_head_whenSendStallsBeyondSendTimeout_thenRaisesSendTimeoutError(
             await response(_http_scope("HEAD"), receive, send)
 
 
+async def test_head_whenBodyIsMemoryStream_thenProducerSeesClosedReceiver():
+    sender, receiver = anyio.create_memory_object_stream(1)
+    response = EventSourceResponse(receiver)
+
+    async def send(message):
+        pass
+
+    async def receive():  # pragma: no cover
+        pytest.fail("HEAD must not listen for events")
+
+    async with sender, receiver:
+        await response(_http_scope("HEAD"), receive, send)
+        with pytest.raises(anyio.BrokenResourceError):
+            sender.send_nowait("no reader")
+
+
+@pytest.mark.parametrize("failure", [None, "http.response.start", "http.response.body"])
+async def test_head_whenContentIsSync_thenCloseWithoutIterating(failure):
+    closed = []
+
+    class Content:
+        def __iter__(self):
+            pytest.fail("HEAD must not enter the iterator")
+
+        def close(self):
+            closed.append(True)
+
+    async def send(message):
+        if message["type"] == failure:
+            raise OSError("send failed")
+
+    async def receive():  # pragma: no cover
+        pytest.fail("HEAD must not listen for events")
+
+    response = EventSourceResponse(Content())
+    if failure is None:
+        await response(_http_scope("HEAD"), receive, send)
+    else:
+        with pytest.raises(OSError, match="send failed"):
+            await response(_http_scope("HEAD"), receive, send)
+    assert closed == [True]
+
+
 async def test_get_whenCalled_thenStreamIsUnaffected():
     """The HEAD short-circuit must not change GET behaviour."""
 
