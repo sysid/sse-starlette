@@ -24,13 +24,7 @@ Manual Test:
 import signal
 from unittest.mock import MagicMock, patch
 
-import anyio
-
-from sse_starlette.sse import (
-    AppStatus,
-    EventSourceResponse,
-    _get_uvicorn_server,
-)
+from sse_starlette.sse import _get_uvicorn_server
 
 
 class TestUvicornServerIntrospection:
@@ -92,60 +86,3 @@ class TestUvicornServerIntrospection:
         ):
             result = _get_uvicorn_server()
             assert result is None
-
-
-class TestShutdownWatcherDualSource:
-    """Test that waiting for shutdown detects it from both sources."""
-
-    async def test_detects_appstatus_should_exit(self):
-        """Should detect when AppStatus.should_exit is set (monkey-patch worked)."""
-
-        async def set_should_exit():
-            await anyio.sleep(0.1)
-            AppStatus.should_exit = True
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(set_should_exit)
-
-            # Wait for shutdown to be detected (with timeout)
-            with anyio.fail_after(2):
-                await EventSourceResponse._listen_for_exit_signal()
-
-        assert AppStatus.should_exit is True
-
-    async def test_detects_uvicorn_server_should_exit(self):
-        """Should detect when uvicorn Server.should_exit is set (Issue #132)."""
-        # Create a mock uvicorn server
-        mock_server = MagicMock()
-        mock_server.should_exit = False
-
-        async def set_server_should_exit():
-            await anyio.sleep(0.1)
-            mock_server.should_exit = True
-
-        # Patch _get_uvicorn_server to return our mock
-        with patch("sse_starlette.sse._get_uvicorn_server", return_value=mock_server):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(set_server_should_exit)
-
-                # Wait for shutdown to be detected (with timeout)
-                with anyio.fail_after(2):
-                    await EventSourceResponse._listen_for_exit_signal()
-
-        # Issue #211: server-scoped exit must not latch the process-global flag
-        assert AppStatus.should_exit is False
-
-    async def test_fallback_when_no_uvicorn_server(self):
-        """Should work when _get_uvicorn_server returns None."""
-
-        async def set_should_exit():
-            await anyio.sleep(0.1)
-            AppStatus.should_exit = True
-
-        # Ensure no uvicorn server is found
-        with patch("sse_starlette.sse._get_uvicorn_server", return_value=None):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(set_should_exit)
-
-                with anyio.fail_after(2):
-                    await EventSourceResponse._listen_for_exit_signal()

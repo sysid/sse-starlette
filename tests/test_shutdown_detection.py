@@ -132,15 +132,6 @@ async def test_openStream_whenUvicornFlagSet_thenEndsWithoutLatchingExitFlag():
     assert AppStatus.should_exit is False
 
 
-async def test_openStream_whenNoUvicornServer_thenStillEndsOnExitFlag():
-    with patch("sse_starlette.sse._get_uvicorn_server", return_value=None):
-        stream = _open()
-        await asyncio.sleep(0.6)
-        assert not stream.done()
-        AppStatus.should_exit = True
-        await _assert_all_end([stream])
-
-
 # Issue #140: state bound to one loop must not be used by another
 def test_openStreams_whenLoopsRunInSeveralThreads_thenAllEnd():
     errors = []

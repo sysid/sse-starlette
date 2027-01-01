@@ -12,7 +12,6 @@ Setup/teardown handled by conftest.reset_shutdown_state fixture.
 
 import asyncio
 import gc
-import threading
 import weakref
 from typing import List
 
@@ -41,37 +40,6 @@ def poll_tasks(monkeypatch):
 
 class TestMultiLoopSafety:
     """Test suite for multi-loop and thread safety."""
-
-    def test_thread_isolation(self, poll_tasks):
-        """Test that the poll task is isolated between different threads."""
-        errors: List = []
-
-        async def wait_briefly():
-            waiting = asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
-            await asyncio.sleep(0.05)
-            waiting.cancel()
-
-        def run_in_thread():
-            """Wait for shutdown in a new thread with its own event loop."""
-            try:
-                asyncio.run(wait_briefly())
-            except Exception as e:
-                errors.append(e)
-
-        threads = []
-        for _ in range(3):
-            thread = threading.Thread(target=run_in_thread)
-            threads.append(thread)
-            thread.start()
-
-        for thread in threads:
-            thread.join()
-
-        assert not errors, f"Errors occurred: {errors}"
-        assert len(poll_tasks) == 3
-        assert len(set(id(t) for t in poll_tasks)) == 3, (
-            "Poll tasks should be unique per thread"
-        )
 
     async def test_pollTask_whenManyStreamsWait_thenHoldsOneCallback(self, poll_tasks):
         """
@@ -135,40 +103,6 @@ class TestIssue149HandleExitSignaling:
     streams of the loop wait for it.
     """
 
-    async def test_handle_exit_wakes_waiting_task(self):
-        """
-        Test that handle_exit() wakes a task waiting on _listen_for_exit_signal.
-
-        The watcher polls should_exit every 0.5s, so we need to wait for that.
-        """
-        task_exited = asyncio.Event()
-
-        async def wait_for_exit():
-            await EventSourceResponse._listen_for_exit_signal()
-            task_exited.set()
-
-        task = asyncio.create_task(wait_for_exit())
-        await asyncio.sleep(0.1)  # Let task start waiting
-
-        original = AppStatus.original_handler
-        AppStatus.original_handler = None  # prevent calling Uvicorn handler if existent
-        try:
-            # Simulate shutdown signal
-            AppStatus.handle_exit()
-        finally:
-            AppStatus.original_handler = original
-
-        # Wait for watcher to poll and broadcast (max 0.5s + margin)
-        try:
-            await asyncio.wait_for(task_exited.wait(), timeout=1.0)
-        except asyncio.TimeoutError:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            pytest.fail("handle_exit() failed to wake waiting task within timeout.")
-
     async def test_handle_exit_wakes_multiple_waiting_tasks(self):
         """Test that handle_exit() wakes ALL waiting tasks."""
         num_tasks = 3
@@ -230,23 +164,6 @@ class TestIssue149HandleExitSignaling:
         finally:
             AppStatus.enable_automatic_graceful_drain = original_drain
             AppStatus.original_handler = original_handler
-
-    async def test_all_tasks_share_same_shutdown_state(self, poll_tasks):
-        """
-        Verify that all tasks created with asyncio.create_task() on the same event
-        loop share the same poll task.
-        """
-        tasks = [
-            asyncio.create_task(EventSourceResponse._listen_for_exit_signal())
-            for _ in range(3)
-        ]
-        await asyncio.sleep(0.05)
-        assert not any(task.done() for task in tasks)
-
-        unique_ids = set(id(t) for t in poll_tasks)
-        assert len(unique_ids) == 1, (
-            f"Expected all tasks to share one poll task, but found {len(unique_ids)}."
-        )
 
 
 class TestUvicornIntrospection:
