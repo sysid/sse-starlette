@@ -1,7 +1,39 @@
 import functools
 import re
 import json
+import warnings
 from typing import Optional, Any, Union
+
+
+# Data that json.dumps accepts but str() turns into a Python repr (see #265).
+_STRUCTURED_TYPES = (dict, list, tuple, set)
+_BYTES_TYPES = (bytes, bytearray, memoryview)
+
+
+def _warn_unsupported_data(data: Any, stacklevel: int) -> None:
+    """Warn when data would be sent as its Python repr instead of text.
+
+    Rejecting it outright is the plan for 6.0.0; until then the event still
+    encodes the same way it always did, so nothing changes silently.
+    """
+    if data is None or isinstance(data, str):
+        return
+    if isinstance(data, _BYTES_TYPES):
+        warnings.warn(
+            "data must be text, got bytes. Decode it first, or use "
+            "JSONServerSentEvent to send JSON. This will raise TypeError in "
+            "sse-starlette 6.0.0.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
+    elif isinstance(data, _STRUCTURED_TYPES) or hasattr(type(data), "model_dump"):
+        warnings.warn(
+            f"data must be text, got {type(data).__name__}. Use "
+            "JSONServerSentEvent to send JSON. This will raise TypeError in "
+            "sse-starlette 6.0.0.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
 
 
 class ServerSentEvent:
@@ -23,6 +55,7 @@ class ServerSentEvent:
         sep: Optional[str] = None,
     ) -> None:
         self.data = data
+        self._checked_data = data
         self.event = event
         self.id = id
         self.retry = retry
@@ -31,6 +64,7 @@ class ServerSentEvent:
         # Fail where the event is created: the same event may go to many streams, and
         # an error in encode() would end all of them.
         self._check_single_line_fields()
+        _warn_unsupported_data(data, stacklevel=3)
 
     def _check_single_line_fields(self) -> None:
         # Runs twice per event, so no loop over the two fields.
@@ -51,6 +85,9 @@ class ServerSentEvent:
     def encode(self) -> bytes:
         # Again, because the fields may have been assigned after creation.
         self._check_single_line_fields()
+        if self.data is not self._checked_data:
+            self._checked_data = self.data
+            _warn_unsupported_data(self.data, stacklevel=3)
 
         buffer = ""
         if self.comment is not None:
@@ -146,4 +183,5 @@ def ensure_bytes(data: Union[bytes, dict, ServerSentEvent, Any], sep: str) -> by
     if isinstance(data, dict):
         data = {**data, "sep": sep}
         return ServerSentEvent(**data).encode()
+    _warn_unsupported_data(data, stacklevel=3)
     return ServerSentEvent(str(data), sep=sep).encode()
