@@ -1,9 +1,11 @@
 import functools
 import json
+import warnings
 from datetime import date
 from enum import Enum
 
 import pytest
+from pydantic import BaseModel
 
 from sse_starlette.event import ServerSentEvent, JSONServerSentEvent, ensure_bytes
 
@@ -56,6 +58,84 @@ def test_server_sent_event(input, expected):
         assert ServerSentEvent(input).encode() == expected
     else:
         assert ServerSentEvent(**input).encode() == expected
+
+
+def test_sse_whenDataIsDict_thenWarnsToUseJSONServerSentEvent():
+    """A dict would be sent as its Python repr, which the browser cannot parse."""
+    with pytest.warns(DeprecationWarning, match="Use JSONServerSentEvent"):
+        assert ServerSentEvent(data={"ok": True}).encode() == (
+            b"data: {'ok': True}\r\n\r\n"
+        )
+
+
+@pytest.mark.parametrize("data", [[1, None], (1, 2), {1, 2}])
+def test_sse_whenDataIsStructured_thenWarns(data):
+    with pytest.warns(DeprecationWarning, match="Use JSONServerSentEvent"):
+        ServerSentEvent(data=data)
+
+
+@pytest.mark.parametrize("data", [b"hello", bytearray(b"hello"), memoryview(b"h")])
+def test_sse_whenDataIsBytesLike_thenWarnsToDecodeFirst(data):
+    with pytest.warns(DeprecationWarning, match="Decode it first"):
+        ServerSentEvent(data=data)
+
+
+def test_sse_whenDataIsPydanticModel_thenWarns():
+    class Item(BaseModel):
+        name: str
+
+    with pytest.warns(DeprecationWarning, match="got Item"):
+        ServerSentEvent(data=Item(name="lamp"))
+
+
+@pytest.mark.parametrize("data", ["text", 42, 1.5, True, date(2026, 1, 2)])
+def test_sse_whenDataIsTextOrScalar_thenDoesNotWarn(data):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert ServerSentEvent(data=data).encode()
+
+
+def test_sse_whenDataIsStrSubclass_thenDoesNotWarn():
+    class Markup(str):
+        pass
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert ServerSentEvent(data=Markup("<b>")).encode() == b"data: <b>\r\n\r\n"
+
+
+def test_sse_whenDataAssignedAfterCreation_thenWarnsOnEncode():
+    """encode() re-checks, because data may be assigned after the event is built."""
+    event = ServerSentEvent(data="text")
+    event.data = {"ok": True}
+    with pytest.warns(DeprecationWarning, match="Use JSONServerSentEvent"):
+        event.encode()
+
+
+def test_ensure_bytes_whenPlainStructuredValue_thenWarns():
+    """A yielded list never reaches ServerSentEvent: ensure_bytes str()s it first."""
+    with pytest.warns(DeprecationWarning, match="Use JSONServerSentEvent"):
+        assert ensure_bytes([1, None], "\r\n") == b"data: [1, None]\r\n\r\n"
+
+
+def test_ensure_bytes_whenDictValue_thenWarns():
+    with pytest.warns(DeprecationWarning, match="Use JSONServerSentEvent"):
+        ensure_bytes({"data": {"ok": True}}, "\r\n")
+
+
+def test_ensure_bytes_whenRawBytes_thenDoesNotWarn():
+    """Raw bytes are a preformatted frame and are sent unchanged."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert ensure_bytes(b"data: raw\n\n", "\r\n") == b"data: raw\n\n"
+
+
+def test_json_sse_whenDataIsDict_thenDoesNotWarn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert (
+            JSONServerSentEvent({"ok": True}).encode() == b'data: {"ok":true}\r\n\r\n'
+        )
 
 
 def test_server_sent_event_id_with_nul_raises():
