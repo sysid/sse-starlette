@@ -1,7 +1,26 @@
 import functools
 import re
 import json
+import warnings
 from typing import Optional, Any, Union
+
+
+_NOT_TEXT = (dict, list, tuple, set, frozenset, bytes, bytearray, memoryview)
+
+
+def _warn_if_not_text(data: Any) -> None:
+    # On the type, as in _dump_model: a model class or a Mock is no model.
+    if not (isinstance(data, _NOT_TEXT) or hasattr(type(data), "model_dump")):
+        return
+    hint = "Use JSONServerSentEvent to send JSON."
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        hint = "Decode it first."
+    warnings.warn(
+        f"data should be text, got {type(data).__name__}; its str() is sent. "
+        f"{hint} This will raise TypeError in 6.0.0.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 class ServerSentEvent:
@@ -31,6 +50,7 @@ class ServerSentEvent:
         # Fail where the event is created: the same event may go to many streams, and
         # an error in encode() would end all of them.
         self._check_single_line_fields()
+        _warn_if_not_text(data)
 
     def _check_single_line_fields(self) -> None:
         # Runs twice per event, so no loop over the two fields.
@@ -69,6 +89,7 @@ class ServerSentEvent:
             buffer += "".join(("event: ", self.event, self._sep))
 
         if self.data is not None:
+            _warn_if_not_text(self.data)
             # Break multi-line data into multiple data: lines
             line_sep = f"{self._sep}data: "
             buffer += (
@@ -146,4 +167,6 @@ def ensure_bytes(data: Union[bytes, dict, ServerSentEvent, Any], sep: str) -> by
     if isinstance(data, dict):
         data = {**data, "sep": sep}
         return ServerSentEvent(**data).encode()
+    # Here, because str() would hide the type from ServerSentEvent.
+    _warn_if_not_text(data)
     return ServerSentEvent(str(data), sep=sep).encode()
