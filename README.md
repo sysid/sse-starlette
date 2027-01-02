@@ -138,6 +138,9 @@ JSONServerSentEvent(order)                # data: {"createdAt":"2026-01-02"}
 JSONServerSentEvent({"orders": [order]})  # data: {"orders":[{"createdAt":"2026-01-02"}]}
 ```
 
+- `ServerSentEvent` sends text only. Passing a `dict`, `list`, `tuple`, `set`, a bytes-like object or a
+  Pydantic model raises a `DeprecationWarning`, and will raise `TypeError` in 6.0.0: use
+  `JSONServerSentEvent` for JSON, and decode bytes before sending them.
 - Models are encoded with `model_dump(mode="json", by_alias=True)`. For other options, pass your own
   JSON: `ServerSentEvent(order.model_dump_json(by_alias=True, exclude_none=True))`.
 - Pydantic v1 models are not supported and raise `TypeError`.
@@ -652,4 +655,3 @@ Please report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
 [pypi-url]: https://pypi.org/project/sse-starlette/
 [build-image]: https://github.com/sysid/sse-starlette/actions/workflows/build.yml/badge.svg
 [build-url]: https://github.com/sysid/sse-starlette/actions/workflows/build.yml
-
