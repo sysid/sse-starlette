@@ -46,7 +46,7 @@ from fastapi import Depends, FastAPI, Query
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from starlette.requests import Request
 
-from sse_starlette import EventSourceResponse
+from sse_starlette import EventSourceResponse, JSONServerSentEvent
 
 db_bind = create_async_engine("sqlite+aiosqlite:///:memory:")
 AsyncSessionLocal = async_sessionmaker(bind=db_bind, expire_on_commit=False)
@@ -181,7 +181,7 @@ class TaskDatabaseStream:
 
 async def correct_task_stream(
     request: Request, completed: Optional[bool] = None, limit: Optional[int] = None
-) -> AsyncGenerator[dict, None]:
+) -> AsyncGenerator[T.Any, None]:
     """
     CORRECT: Alternative implementation using async generator function.
 
@@ -214,23 +214,23 @@ async def correct_task_stream(
             if await request.is_disconnected():
                 break
 
-            yield {
-                "data": {
+            yield JSONServerSentEvent(
+                {
                     "id": row.id,
                     "title": row.title,
                     "description": row.description,
                     "completed": bool(row.completed),
                 },
-                "event": "task",
-                "id": str(row.id),
-            }
+                event="task",
+                id=str(row.id),
+            )
 
             await asyncio.sleep(0.3)
 
 
 async def incorrect_task_stream_example(
     session: AsyncSession, request: Request
-) -> AsyncGenerator[dict, None]:
+) -> AsyncGenerator[T.Any, None]:
     """
     INCORRECT: This pattern will cause issues with anyio task groups.
 
@@ -246,7 +246,7 @@ async def incorrect_task_stream_example(
     rows = result.fetchall()
 
     for row in rows:
-        yield {"data": dict(row._mapping), "event": "task"}
+        yield JSONServerSentEvent(dict(row._mapping), event="task")
 
 
 @app.get("/tasks/stream")
